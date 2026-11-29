@@ -418,7 +418,7 @@ public sealed class PSyncFileSafetyStore : IHostedService
                 {
                     var (uid, count) = pending[i];
                     var pair = _pairManager.GetPairByUID(uid);
-                    var tail = $" had files loading when the game last closed unexpectedly. {count} of their model file(s) are now blocked for 7 days. If this was a false alarm, unblock them in Settings > Sync > Filtering > Blocked files.";
+                    var tail = $" had files loading when the game last closed unexpectedly. {count} of their model file(s) are now blocked for 7 days. If this was a false alarm, unblock them in Settings > VierAI > Pairs & Files > Blocked files.";
                     if (pair != null && pair.Address != nint.Zero && !string.IsNullOrEmpty(pair.PlayerName))
                     {
                         _mediator.Publish(new PSyncChatNoticeMessage($"{pair.PlayerName} ({pair.UserData.AliasOrUID})" + tail, pair));

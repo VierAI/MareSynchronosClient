@@ -24,9 +24,7 @@ public partial class SettingsUi
         new(TransfersTabs.Bandwidth, "Bandwidth", DrawTransfersBandwidth),
         new(TransfersTabs.Overlay, "Overlay", DrawTransfersOverlay),
         new(TransfersTabs.Preload, "Preload", DrawTransfersPreload),
-        new(TransfersTabs.Priority, "Priority", DrawTransfersPriority),
         new(TransfersTabs.Current, "Current", DrawTransfersCurrent),
-        new(TransfersTabs.Usage, "Usage", DrawTransfersUsage),
     ];
 
     private enum TransfersTabs
@@ -34,9 +32,7 @@ public partial class SettingsUi
         Bandwidth,
         Overlay,
         Preload,
-        Priority,
-        Current,
-        Usage
+        Current
     }
 
     private void DrawTransferSettings()
@@ -95,7 +91,7 @@ public partial class SettingsUi
             _configService.Save();
             Mediator.Publish(new DownloadLimitChangedMessage());
         }
-        _uiShared.DrawHelpText("Split per priority tier (Settings > Transfers > Priority: listed, in-game friends, party/alliance, direct syncs, everyone else): each tier gets 1/5 of this number, then each tier lends half (rounded down) of what it has to the tier below." + UiSharedService.TooltipSeparator + "A tier with more work than its share takes back as many slots as it needs from the tiers below it; their running work finishes first, only queued work waits. Shares of idle tiers stay reserved so their work starts at once. Below 5 there is no split (best tier first).");
+        _uiShared.DrawHelpText("Split per priority tier (Settings > VierAI > Downloads: listed, in-game friends, party/alliance, direct syncs, everyone else): each tier gets 1/5 of this number, then each tier lends half (rounded down) of what it has to the tier below." + UiSharedService.TooltipSeparator + "A tier with more work than its share takes back as many slots as it needs from the tiers below it; their running work finishes first, only queued work waits. Shares of idle tiers stay reserved so their work starts at once. Below 5 there is no split (best tier first).");
         ImGui.TextDisabled("Per tier now (listed/friends/party/direct/everyone): " + MareSynchronos.WebAPI.Files.TierSlots.Describe(maxParallelDownloads));
         UiSharedService.ColorText("Lower this if your game can't keep up.", ImGuiColors.DalamudYellow);
         ImGuiHelpers.ScaledDummy(2f);
@@ -198,15 +194,6 @@ public partial class SettingsUi
 
         if (!showUploading) ImGui.EndDisabled();
         if (!showTransferBars) ImGui.EndDisabled();
-    }
-
-    private readonly MareSynchronos.UI.Components.TransferUsageView _transferUsageView = new();
-
-    // Fork (1.15.5.1211): same view as the Usage window (main window title bar, chart icon).
-    private void DrawTransfersUsage()
-    {
-        _uiShared.DrawHelpText("Also available as its own window from the chart icon in the main window title bar.");
-        _transferUsageView.Draw(_uiShared);
     }
 
     private void DrawTransfersCurrent()

@@ -16,7 +16,7 @@ using System.Text.Json;
 namespace MareSynchronos.Interop.Ipc;
 
 /// <summary>
-/// Fork (1.15.5.1210): read-only debug IPC for local debugging tools. Off unless the user enables 'Allow local debug tools to read pair info' in Settings > Debug; while off, GetPairStates returns an empty array.
+/// Fork (1.15.5.1210): read-only debug IPC for local debugging tools. Off unless the user enables 'Allow local debug tools to read pair info' in Settings > VierAI > Diagnostics; while off, GetPairStates returns an empty array.
 /// - <c>PSync.GetPairStatesVersion</c> () -> int, currently 4.
 /// - <c>PSync.GetPairStates</c> () -> string: a JSON array, one object per visible pair:
 ///   {objIndex, name, state (loaded/paused/redrawing/waiting), lastApplyUtc (ISO 8601 or null), dataHash, noise (active/fading[:reason]/failed/none; v3 reason: loopEnded, oneShot, timeEnded, soundRemoved, moved),

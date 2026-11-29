@@ -10,16 +10,17 @@ Everything in this section is VierAI's fork work, not part of the official Playe
 
 ### Features
 
+- **VierAI settings page** *(in testing)* [1.15.6.302]: every VierAI setting now lives on one "VierAI" page in Settings, with tabs for Noises, Animations, Downloads, Pairs & Files, Texture Cap, Memory and Diagnostics. Nothing was reset: your saved settings carry over. The Noises window gear opens the Noises tab.
 - Noises window and Noises folder in the main window: see who is playing modded sounds, hover a row to target them, mute or pause from the list; detection counts only a player's own sounds; unmuting or Reapply Last Data restores their music, looping emote sounds and speaker icon
 - Sound icon next to pairs (active or fading) with a speaker wave; optional speaker on name tags
-- Download priority: five tiers (listed players, in-game friends, party and alliance members, direct pairs, everyone else), Priority settings tab, Prioritize in the Pair Data menu; nearer players first within a tier (whole alliance in the party tier *(in testing, 1216)*)
+- Download priority: five tiers (listed players, in-game friends, party and alliance members, direct pairs, everyone else), Settings > VierAI > Downloads, Prioritize in the Pair Data menu; nearer players first within a tier (whole alliance in the party tier *(in testing, 1216)*)
 - Downloads window shows only active transfers with names; bars show Waiting when idle and keep a transfer's progress between file groups
 - Texture size cap (off by default): shrinks oversized textures on tiny models, judged by the model's real size; eyes keep at least 2K
 - Syncshells show how many members you can only reach through that shell, as a green (N)
 - Noises: configurable fade time (10-300 s) and muted row hide delay (5-60 s); stable row order; buttons on hover; red icon for muted rows
 - Right-click menu: Reapply Last Data moved to the top level and Send Pair Request moved into the Pair Data submenu (the Reapply and Send Pair Request actions themselves are upstream PlayerSync; VierAI only moved them)
 - *(in testing, 1216)* Right-click menu: Override auto pause for players paused by the VRAM, triangle or height threshold
-- *(in testing, 1216)* Settings > Debug: 'Allow local debug tools to read pair info' (off by default)
+- *(in testing, 1216)* Settings > VierAI > Diagnostics: 'Allow local debug tools to read pair info' (off by default)
 - *(in testing, 1217)* Players the game is not drawing show a "Not drawn" icon; their downloads wait unless they are listed, in-game friends or party/alliance members
 - *(in testing, 1217)* Pair tooltip shows why a player is waiting (tier, queue position, downloading, not drawn, budget, waiting for data) and where their files came from
 - *(in testing, 1217)* Visible pairs show their approximate VRAM and triangles inline (e.g. "312 MB, 450k tris"), yellow or red over your thresholds
@@ -30,10 +31,10 @@ Everything in this section is VierAI's fork work, not part of the official Playe
 - *(in testing, 1417)* Pair request window: hover a request to focus that player, right-click to target them
 - *(in testing, 1414)* Hovering a pair targets them only while hovered (builds on upstream PlayerSync's "target pairs on hover" option, which is the official team's work)
 - *(in testing, 1417)* Player names in PSync chat warnings are clickable
-- *(in testing, 1417)* Settings > Sync: count of blocked files, with a button to clear them
+- *(in testing, 1417)* Settings > VierAI > Pairs & Files: count of blocked files, with a button to clear them
 - *(in testing, 1424)* Help > Their Pair Data > Workload tab: how many pairs are online, visible, loaded, waiting, applying or paused, with total file size, estimated VRAM and triangles, and a sortable top list
 - *(in testing, 1423)* Local debug tools (only with 'Allow local debug tools to read pair info' on) can read per-pair file size, VRAM and triangle estimates
-- *(internal debug builds only, not in public releases)* Settings > Debug > "Dump all sync info" (or /psync dump): writes one local text file with every player and pair in view (permissions incl. sounds/animations/VFX off, noise state), the files received and applied per pair by type (game path -> file and source: PS cache, local mod, file swap or raw), what Penumbra has loaded on them now, recent sound (.scd, incl. VFX-bound under vfx/) and VFX/animation loads per object with a modded flag, and the sounds the game is playing right now matched to the nearest object. Read-only; mute behavior is unchanged
+- *(internal debug builds only, not in public releases)* Settings > VierAI > Diagnostics > "Dump all sync info" (or /psync dump): writes one local text file with every player and pair in view (permissions incl. sounds/animations/VFX off, noise state), the files received and applied per pair by type (game path -> file and source: PS cache, local mod, file swap or raw), what Penumbra has loaded on them now, recent sound (.scd, incl. VFX-bound under vfx/) and VFX/animation loads per object with a modded flag, and the sounds the game is playing right now matched to the nearest object. Read-only; mute behavior is unchanged
 
 ### Fixes
 

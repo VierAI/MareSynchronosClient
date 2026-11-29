@@ -142,12 +142,12 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         };
 
         Mediator.Subscribe<OpenSettingsUiMessage>(this, (_) => Toggle());
-        // 1706: Noises window gear: open at Interface > Game UI.
+        // Noises window gear: open at VierAI > Noises (1.15.6.302; was Interface > Game UI).
         Mediator.Subscribe<OpenSettingsGameUiMessage>(this, (_) =>
         {
             IsOpen = true;
-            _selectedNavItem = NavItems.SelectMany(g => g.Items).FirstOrDefault(i => string.Equals(i.Label, "Interface", StringComparison.Ordinal)) ?? _selectedNavItem;
-            _selectedTabInterface = InterfaceTabsList.First(t => t.Id == InterfaceTabs.Game);
+            _selectedNavItem = NavItems.SelectMany(g => g.Items).FirstOrDefault(i => i.Id == SettingsNav.VierAI) ?? _selectedNavItem;
+            _selectedTabVierAI = VierAITabsList.First(t => t.Id == VierAITabs.Noises);
         });
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<CutsceneStartMessage>(this, (_) => UiSharedService_GposeStart());
@@ -216,13 +216,19 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         Vanity,
         Help,
         Debug,
-        About
+        About,
+        VierAI
     }
 
     private List<(string GroupLabel, IReadOnlyList<UiNav.NavItem<SettingsNav>> Items)>? _navItems;
 
     private IReadOnlyList<(string GroupLabel, IReadOnlyList<UiNav.NavItem<SettingsNav>> Items)> NavItems => _navItems ??= new()
     {
+        // 1.15.6.302: every VierAI-fied setting in one place.
+        ("VierAI", new List<UiNav.NavItem<SettingsNav>>
+        {
+            new(SettingsNav.VierAI, "VierAI", DrawVierAISettings, FontAwesomeIcon.Star),
+        }),
         ("General", new List<UiNav.NavItem<SettingsNav>>
         {
             new(SettingsNav.General, "Interface", DrawInterfaceSettings, FontAwesomeIcon.Display),

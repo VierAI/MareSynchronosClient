@@ -8,7 +8,7 @@ using System.Numerics;
 namespace MareSynchronos.UI.Components;
 
 /// <summary>Fork (1.15.5.1211): the transfer usage view (line graph of MiB per minute, bar graph of monthly totals, download and upload, and past sessions). Shared by the Usage window and
-/// Settings > Transfers > Usage. Arrays and lists are reused; they are refreshed at most once a second.</summary>
+/// Settings > VierAI > Downloads. Arrays and lists are reused; they are refreshed at most once a second.</summary>
 public sealed class TransferUsageView
 {
     private static readonly Vector4 DownColor = new(0.35f, 0.65f, 1f, 1f);

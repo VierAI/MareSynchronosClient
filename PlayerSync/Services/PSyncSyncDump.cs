@@ -18,7 +18,7 @@ using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
 
 namespace MareSynchronos.Services;
 
-/// <summary>1.15.5.1703: write a "Dump all sync info" file (Settings > Debug button, or /psync dump).</summary>
+/// <summary>1.15.5.1703: write a "Dump all sync info" file (Settings > VierAI > Diagnostics button, or /psync dump).</summary>
 public record PSyncDumpSyncInfoMessage : MessageBase;
 
 /// <summary>

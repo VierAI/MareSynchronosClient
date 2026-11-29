@@ -642,8 +642,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
         CacheFolderHealthCheck.DrawWarning(_dalamudUtil.IsWine, _configService.Current.CacheFolder);
 
-        WineAnalysisSetting.Draw(_dalamudUtil.IsWine);
-
         float maxCacheSize = (float)_configService.Current.MaxLocalCacheInGiB;
         if (ImGui.SliderFloat("Maximum Storage Size in GiB", ref maxCacheSize, 1f, 200f, "%.2f GiB"))
         {

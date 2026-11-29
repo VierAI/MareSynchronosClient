@@ -8,7 +8,7 @@ using MareSynchronos.Services;
 namespace MareSynchronos.UI.Components;
 
 /// <summary>1.15.6.203: whitelist (green) / blacklist (red) words and the auto-mute checkbox, shared by the Noises filter
-/// dropdown and Settings > Game UI.</summary>
+/// dropdown and Settings > VierAI > Noises.</summary>
 internal static class NoiseFilterEditor
 {
     public static void Draw(UiSharedService ui, string idPrefix)
