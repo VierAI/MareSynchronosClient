@@ -19,6 +19,7 @@ public sealed class TransferUsageView
     private const int MonthCount = 12;
     private readonly long[] _monthDown = new long[MonthCount];
     private readonly long[] _monthUp = new long[MonthCount];
+    private readonly int[] _monthSkipped = new int[MonthCount];
     private readonly DateTime[] _monthStart = new DateTime[MonthCount];
     private readonly string[] _monthLabel = new string[MonthCount];
     private readonly string[] _monthTip = new string[MonthCount];
@@ -28,6 +29,7 @@ public sealed class TransferUsageView
     private long _seenVersion = -1;
     private long _nextRefresh;
     private string _header = string.Empty;
+    private string _monthLine = string.Empty;
     private string _overlay = string.Empty;
     private string _minutesText = string.Empty;
     private readonly List<(string Start, string Length, string Down, string Up)> _sessionRows = new();
@@ -43,23 +45,25 @@ public sealed class TransferUsageView
         for (var i = 0; i < _count; i++) _max = Math.Max(_max, Math.Max(_down[i], _up[i]));
         TransferUsage.CopySessions(_sessions);
         var length = DateTimeOffset.UtcNow - TransferUsage.SessionStart;
-        _header = $"This session ({FormatDuration(length.TotalSeconds)}): downloaded {UiSharedService.ByteToString(TransferUsage.SessionDownloaded)}, uploaded {UiSharedService.ByteToString(TransferUsage.SessionUploaded)}";
+        _header = $"This session ({FormatDuration(length.TotalSeconds)}): downloaded {UiSharedService.ByteToString(TransferUsage.SessionDownloaded)}, uploaded {UiSharedService.ByteToString(TransferUsage.SessionUploaded)}{TransferUsage.SkippedSuffix(TransferUsage.SessionSkippedFiles)}";
         _overlay = $"MiB per minute (max {_max:0.##})";
         _minutesText = $"Last {_count} minute(s), oldest on the left.";
-        TransferUsage.CopyMonths(_monthDown, _monthUp, _monthStart, MonthCount);
+        TransferUsage.CopyMonths(_monthDown, _monthUp, _monthSkipped, _monthStart, MonthCount);
         _monthMax = 1;
         for (var i = 0; i < MonthCount; i++)
         {
             _monthMax = Math.Max(_monthMax, Math.Max(_monthDown[i], _monthUp[i]));
             _monthLabel[i] = _monthStart[i].ToString("MMM", System.Globalization.CultureInfo.InvariantCulture);
-            _monthTip[i] = $"{_monthStart[i]:MMMM yyyy}{(i == MonthCount - 1 ? " (so far)" : string.Empty)}\nDownloaded: {UiSharedService.ByteToString(_monthDown[i])} ({_monthDown[i]:N0} bytes)\nUploaded: {UiSharedService.ByteToString(_monthUp[i])} ({_monthUp[i]:N0} bytes)";
+            _monthTip[i] = $"{_monthStart[i]:MMMM yyyy}{(i == MonthCount - 1 ? " (so far)" : string.Empty)}\nDownloaded: {UiSharedService.ByteToString(_monthDown[i])} ({_monthDown[i]:N0} bytes)\nUploaded: {UiSharedService.ByteToString(_monthUp[i])} ({_monthUp[i]:N0} bytes)\nFiles the server already had (checked, not uploaded): {_monthSkipped[i]:N0}";
         }
+        var cur = MonthCount - 1;
+        _monthLine = $"This month ({_monthStart[cur]:MMMM}): downloaded {UiSharedService.ByteToString(_monthDown[cur])}, uploaded {UiSharedService.ByteToString(_monthUp[cur])}{TransferUsage.SkippedSuffix(_monthSkipped[cur])}";
         _sessionRows.Clear();
         for (var i = 0; i < _sessions.Count; i++)
         {
             var s = _sessions[i];
             _sessionRows.Add((s.StartUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") + (i == 0 ? " (now)" : string.Empty),
-                FormatDuration(s.DurationSeconds), UiSharedService.ByteToString(s.Downloaded), UiSharedService.ByteToString(s.Uploaded)));
+                FormatDuration(s.DurationSeconds), UiSharedService.ByteToString(s.Downloaded), UiSharedService.ByteToString(s.Uploaded) + TransferUsage.SkippedSuffix(s.SkippedFiles)));
         }
     }
 
@@ -67,7 +71,9 @@ public sealed class TransferUsageView
     {
         Refresh();
         ImGui.TextUnformatted(_header);
-        UiSharedService.AttachToolTip("PlayerSync file transfers only (compressed bytes actually sent over the network). Files the server already has are not sent again and are not counted. The server connection itself is not counted.");
+        UiSharedService.AttachToolTip("PlayerSync file transfers only (compressed bytes actually sent over the network). Files the server already has are not sent again, so their bytes are not counted; the number of those files is shown after the uploaded bytes (each file once per session). The server connection itself is not counted.");
+        ImGui.TextUnformatted(_monthLine);
+        UiSharedService.AttachToolTip("Uploaded bytes only count what was really sent. The files in brackets were checked during uploads and the server already had them, so nothing was sent. Each file is counted once per month, however often it is checked again; files from before this was added are not included.");
 
         var width = Math.Max(200f, ImGui.GetContentRegionAvail().X);
         var size = new Vector2(width, 120 * ImGuiHelpers.GlobalScale);
@@ -129,7 +135,7 @@ public sealed class TransferUsageView
     private void DrawMonths(float width)
     {
         ImGui.TextUnformatted("Monthly totals (last 12 months)");
-        UiSharedService.AttachToolTip("Same counting as the graph above: each transfer is added to the month (local time) it finished or was cancelled. Uploaded is only the compressed bytes actually sent; files the server already had are not uploaded again and are not counted. Months from before this view existed are seeded from the session history.");
+        UiSharedService.AttachToolTip("Same counting as the graph above: each transfer is added to the month (local time) it finished or was cancelled. Uploaded is only the compressed bytes actually sent; files the server already had are not uploaded again, so their bytes are not counted (their number is in the hover text). Months from before this view existed are seeded from the session history.");
         var scale = ImGuiHelpers.GlobalScale;
         var height = 120 * scale;
         var labelH = ImGui.GetTextLineHeight();

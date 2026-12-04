@@ -5,8 +5,20 @@
     <PropertyGroup>
       <_PSyncCheckScript>$(MSBuildThisFileDirectory)build/check-public-artifacts.py</_PSyncCheckScript>
     </PropertyGroup>
-    <!-- The leak-check script is kept out of the public source tree; the public release is checked before upload. -->
-    <Exec Command="python3 &quot;$(_PSyncCheckScript)&quot; &quot;$(TargetPath)&quot; &quot;$(OutputPath)&quot;" Condition="Exists('$(_PSyncCheckScript)')" />
+    <!-- 1.15.6.417 (415 audit L-2): the public squash excludes the checker. Skip with a message there; still fail if the full tree is missing it. -->
+    <Error Text="Public artifact check script missing: $(_PSyncCheckScript)" Condition="!Exists('$(_PSyncCheckScript)') AND Exists('$(MSBuildThisFileDirectory)AUDIT.md')" />
+    <Message Importance="high" Condition="!Exists('$(_PSyncCheckScript)') AND !Exists('$(MSBuildThisFileDirectory)AUDIT.md')"
+             Text="PSync: public artifact leak check SKIPPED for $(MSBuildProjectName) (checker not in this tree; this is the public squash)." />
+    <Exec Condition="Exists('$(_PSyncCheckScript)')" Command="python3 &quot;$(_PSyncCheckScript)&quot; &quot;$(TargetPath)&quot; &quot;$(OutputPath)&quot;" />
+    <!-- 1.15.6.414 (413 audit I-3): also scan first-party source and test text for names, hosts and local user folders. -->
+    <Exec Condition="'$(MSBuildProjectName)' == 'PlayerSync' AND Exists('$(_PSyncCheckScript)')"
+          Command="python3 &quot;$(_PSyncCheckScript)&quot; --source &quot;$(MSBuildThisFileDirectory)PlayerSync&quot; &quot;$(MSBuildThisFileDirectory)PlayerSync.Validation&quot; &quot;$(MSBuildThisFileDirectory)build/promote-redraw-wait-test&quot;" />
+  </Target>
+  <!-- 1.15.6.413 (public-release audit L-1): say so when the leak check does not run, instead of skipping silently. -->
+  <Target Name="PSyncCheckPublicArtifactsSkipped" AfterTargets="Build"
+          Condition="('$(MSBuildProjectName)' == 'PlayerSync' OR '$(MSBuildProjectName)' == 'PlayerSync.Validation') AND ('$(PSyncInternal)' == 'true' OR ('$(ContinuousIntegrationBuild)' != 'true' AND '$(CI)' != 'true'))">
+    <Message Importance="high" Condition="'$(PSyncInternal)' == 'true'" Text="PSync: public artifact leak check SKIPPED for $(MSBuildProjectName) (internal build, PSyncInternal=true). Never publish this output." />
+    <Message Importance="high" Condition="'$(PSyncInternal)' != 'true'" Text="PSync: public artifact leak check SKIPPED for $(MSBuildProjectName) (not a CI build: set ContinuousIntegrationBuild=true or CI=true). Run build/check-public-artifacts.py on the output before publishing." />
   </Target>
   <!-- 1.15.6.409 (408 I2): run the apply/redraw decision tests (and the leak-check tests in CI) with every PlayerSync build.
        Set PSyncSkipUnitTests=true to skip them. -->
@@ -20,5 +32,7 @@
     <Exec Command="dotnet run --project &quot;$(_PSyncRedrawTest)&quot; -c Release" />
     <Exec Command="python3 &quot;$(_PSyncLeakTest)&quot;"
           Condition="Exists('$(_PSyncLeakTest)') AND ('$(ContinuousIntegrationBuild)' == 'true' OR '$(CI)' == 'true')" />
+    <Message Importance="high" Condition="!Exists('$(_PSyncLeakTest)') AND ('$(ContinuousIntegrationBuild)' == 'true' OR '$(CI)' == 'true')"
+             Text="PSync: leak-check tests SKIPPED (script not in this tree; this is the public squash)." />
   </Target>
 </Project>

@@ -114,6 +114,9 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     // do not use this
     public IntPtr Address { get; private set; } = IntPtr.Zero;
+
+    /// <summary>1.15.6.414: the object table index this handler last saw (-1 when none), for internal diagnostics.</summary>
+    public int PSyncObjectIndex => _objectIndex == ushort.MaxValue ? -1 : _objectIndex;
     /// <summary>1225: the draw object seen on the last framework check (changes on every redraw or recreate).</summary>
     public nint DrawObjectAddress { get; private set; } = nint.Zero;
     public ulong ContentId { get; }

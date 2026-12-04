@@ -238,6 +238,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
 
             failed.AddRange(filesToUpload.Where(f => f.IsForbidden).Select(f => f.Hash));
             var allowed = filesToUpload.Where(f => !f.IsForbidden).ToList();
+            // 1.15.6.413: files the server did not ask for already have it; the usage stats count them as distinct files, not as bytes.
+            var serverAsked = filesToUpload.Select(f => f.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            MareSynchronos.Services.Usage.TransferUsage.AddSkippedUploads(filesPresentLocally.Where(h => !serverAsked.Contains(h)));
             var uploadFailures = new ConcurrentBag<string>();
 
             if (allowed.Count > 0)
@@ -422,6 +425,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         {
             await UploadFileStream(compressedFile, fileHash, filenameExtension, postProgress, fileStoreId, uploadToken).ConfigureAwait(false);
             _verifiedUploadedHashes[fileHash] = DateTime.UtcNow;
+            MareSynchronos.Services.Usage.TransferUsage.NoteUploaded(fileHash); // 1.15.6.413: really sent, so not "already on server"
 
             return true;
         }
@@ -670,6 +674,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         var hashesNeedingUpload = filesToUpload.Where(f => !f.IsForbidden).Select(f => f.Hash).ToHashSet(StringComparer.Ordinal);
         var hashesNotNeedingUpload = unverifiedUploadHashes.Where(hash => !hashesNeedingUpload.Contains(hash) && !failedUploads.ContainsKey(hash) && !_hashesThatAreReportedFileSizeTooLarge.ContainsKey(hash)).ToList();
         Logger.LogDebug("Number of hashes already uploaded and verified: {num}", hashesNotNeedingUpload.Count);
+        // 1.15.6.413: these files were already on the server (the server did not ask for them); counted as distinct files in the usage stats, never as bytes.
+        var forbiddenHashes = filesToUpload.Where(f => f.IsForbidden).Select(f => f.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        MareSynchronos.Services.Usage.TransferUsage.AddSkippedUploads(hashesNotNeedingUpload.Where(h => !forbiddenHashes.Contains(h)));
         foreach (var hash in hashesNotNeedingUpload)
         {
             _verifiedUploadedHashes[hash] = DateTime.UtcNow;

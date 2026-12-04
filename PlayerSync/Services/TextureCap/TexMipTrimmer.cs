@@ -139,17 +139,27 @@ public static class TexMipTrimmer
         }
         Buffer.BlockCopy(data, (int)offsets[skip], output, HeaderSize, (int)payload);
 
+        // 1.15.6.418 (416 audit I-3): a unique temp name so two jobs for the same copy cannot share one, and a failed move never leaves it behind.
+        string? temp = null;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            var temp = destination + ".tmp";
+            temp = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllBytes(temp, output);
             File.Move(temp, destination, true);
+            temp = null;
         }
         catch (Exception ex)
         {
             reason = "write failed: " + ex.Message;
             return false;
+        }
+        finally
+        {
+            if (temp != null)
+            {
+                try { File.Delete(temp); } catch { /* best effort */ }
+            }
         }
 
         return true;

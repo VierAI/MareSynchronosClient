@@ -101,9 +101,10 @@ public sealed class PSyncCrowdService : DisposableMediatorSubscriberBase, IHoste
 
             var cfg = VierAIConfigStore.Current;
             _gpu.SetWanted(cfg.MemoryBudgetEnabled && cfg.MemoryBudgetMode == 1);
+            var budgetRequested = PSyncCrowd.TakeBudgetEvaluationRequest();
             if (cfg.MemoryBudgetEnabled)
             {
-                if (now - _lastBudgetMs >= 3000)
+                if (budgetRequested || now - _lastBudgetMs >= 3000)
                 {
                     _lastBudgetMs = now;
                     EvaluateBudget(visible, cfg);
@@ -115,6 +116,8 @@ public sealed class PSyncCrowdService : DisposableMediatorSubscriberBase, IHoste
                 foreach (var uid in PSyncCrowd.BudgetHeldSince.Keys.ToList()) { PSyncCrowd.BudgetHeldSince.TryRemove(uid, out _); PSyncCrowd.PendingReapply[uid] = 0; }
                 PSyncCrowd.BudgetModeText = "Off";
                 PSyncCrowd.BudgetCapBytes = -1;
+                PSyncCrowd.BudgetAutoCapBytes = -1;
+                PSyncCrowd.BudgetAutoUnavailable = string.Empty;
                 PSyncCrowd.BudgetUsedBytes = -1;
             }
             _budgetWasEnabled = cfg.MemoryBudgetEnabled;
@@ -177,7 +180,7 @@ public sealed class PSyncCrowdService : DisposableMediatorSubscriberBase, IHoste
     }
 
     /// <summary>
-    /// Greedy fill in tier-then-distance order (same tiers as the download queue). Tier 0 always counts and is never held.
+    /// Greedy fill in tier-then-sort-mode order (same tiers as the download queue; the mode is nearest first or, since 418, cheapest first). Tier 0 always counts and is never held.
     /// The first pair that does not fit, and everything after it, is held, so the farthest tier-4 pair is held first and
     /// higher tiers are only touched once lower tiers are all held. Hysteresis: a held pair must fit under cap*(1-margin)
     /// to come back, and no pair changes state more often than the minimum hold time.
@@ -189,23 +192,31 @@ public sealed class PSyncCrowdService : DisposableMediatorSubscriberBase, IHoste
         bool crowded = cfg.MemoryBudgetCrowdedPlayers > 0 && nearby >= cfg.MemoryBudgetCrowdedPlayers;
         long crowdedCap = crowded && cfg.MemoryBudgetCrowdedMiB > 0 ? cfg.MemoryBudgetCrowdedMiB * MiB : long.MaxValue;
 
-        var ordered = visible.Where(p => !p.IsPaused && !PSyncCrowd.IsBlocked(p))
-            .Select(p => (Pair: p, Tier: PSyncCrowd.TierOf(p), Dist: PSyncCrowd.DistanceOf(p.UserData.UID), Cost: Math.Max(0, p.LastAppliedApproximateVRAMBytes)))
-            .OrderBy(x => x.Tier).ThenBy(x => x.Dist).ToList();
+        // 1.15.6.418: tier first, then the chosen sort mode (nearest first by default, or cheapest first) inside the tier.
+        // Cost is kept as -1 for "not estimated yet" so the ordering can place those people last; the budget still counts them as 0.
+        var ordered = PSyncBudgetOrder.Order(
+            visible.Where(p => !p.IsPaused && !PSyncCrowd.IsBlocked(p))
+                .Select(p => (Pair: p, Tier: PSyncCrowd.TierOf(p), Dist: PSyncCrowd.DistanceOf(p.UserData.UID), Known: p.LastAppliedApproximateVRAMBytes, Cost: Math.Max(0, p.LastAppliedApproximateVRAMBytes))),
+            x => new PSyncBudgetOrder.Candidate(x.Pair.UserData.UID, x.Tier, x.Dist, x.Known, !PSyncCrowd.IsBudgetHeld(x.Pair.UserData.UID)),
+            cfg.MemoryBudgetSortMode);
         long syncedApplied = ordered.Where(x => !PSyncCrowd.IsBudgetHeld(x.Pair.UserData.UID)).Sum(x => x.Cost);
 
         long cap = manualCap;
         string mode = "Manual";
+        PSyncCrowd.BudgetAutoCapBytes = -1;
+        PSyncCrowd.BudgetAutoUnavailable = string.Empty;
         if (cfg.MemoryBudgetMode == 1)
         {
             if (_gpu.TryGetCap(syncedApplied, cfg, out var autoCap, out var why))
             {
                 cap = autoCap;
                 mode = "Auto (GPU memory)";
+                PSyncCrowd.BudgetAutoCapBytes = autoCap;
             }
             else
             {
                 mode = $"Manual (Auto unavailable: {why})";
+                PSyncCrowd.BudgetAutoUnavailable = string.IsNullOrWhiteSpace(why) ? "not available" : why;
             }
         }
         if (crowdedCap < cap)
@@ -227,9 +238,11 @@ public sealed class PSyncCrowdService : DisposableMediatorSubscriberBase, IHoste
             bool held = PSyncCrowd.IsBudgetHeld(uid);
             bool allow;
             if (x.Tier == PriorityTiers.Listed || PSyncBudgetExempt.IsExempt(uid)) allow = true; // tier 0 and exempt players are never held
-            else if (exhausted) allow = false;
+            else if (exhausted && cfg.MemoryBudgetSortMode != PSyncBudgetOrder.CheapestFirst) allow = false;
             else
             {
+                // 1.15.6.419 (418 audit L-1): in cheapest mode a later pair that still fits (including an unknown cost
+                // counted as 0) is not skipped just because someone more expensive already overflowed the cap.
                 long limit = held ? (long)(cap * (1 - margin)) : cap;
                 allow = used + x.Cost <= limit;
             }

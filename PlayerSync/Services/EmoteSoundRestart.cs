@@ -82,6 +82,16 @@ public static class EmoteSoundRestart
             IsSeatedEmote(emote), chara->Mode == CharacterModes.InPositionLoop);
     }
 
+    /// <summary>
+    /// 1.15.6.413 (412 audit INFO-3): true when the character is the local player. The restart is for other players' characters; the
+    /// own character is never stopped or replayed (the pair lookup should not return it, this makes sure).
+    /// </summary>
+    private static unsafe bool IsLocalPlayer(Character* chara)
+    {
+        var local = Control.GetLocalPlayer();
+        return local != null && (nint)local == (nint)chara;
+    }
+
     /// <summary>Mode, ModeParam, cpose and pose type of a character, saved before a stop / PlayEmote and restored after.</summary>
     public readonly record struct PoseSnapshot(CharacterModes Mode, byte ModeParam, byte CPoseState, EmoteController.PoseType PoseType);
 
@@ -89,16 +99,18 @@ public static class EmoteSoundRestart
         => new(chara->Mode, chara->ModeParam, chara->EmoteController.CPoseState, chara->EmoteController.CurrentPoseType);
 
     /// <summary>
-    /// Puts the saved pose state back after a stop / PlayEmote: cpose, pose type and ModeParam when they changed, and the mode itself
-    /// when the emote did not start (<paramref name="playFailed"/>) and left the character in normal mode.
+    /// Puts the saved pose state back after a stop / PlayEmote: cpose, pose type and ModeParam when they changed.
+    /// 1.15.6.413 (412 audit LOW-1): when the emote did not start (<paramref name="playFailed"/>) and the character is left in normal
+    /// mode, the mode is NOT set back to the looping one (a looping mode without a running emote is a broken state); the situation
+    /// is only logged, as before 412.
     /// </summary>
-    private static unsafe void RestorePose(Character* chara, PoseSnapshot saved, bool playFailed)
+    private static unsafe void RestorePose(ILogger logger, Character* chara, PoseSnapshot saved, bool playFailed, string who, ushort emoteId)
     {
         if (chara->EmoteController.CPoseState != saved.CPoseState) chara->EmoteController.CPoseState = saved.CPoseState;
         if (chara->EmoteController.CurrentPoseType != saved.PoseType) chara->EmoteController.CurrentPoseType = saved.PoseType;
         if (playFailed && chara->Mode == CharacterModes.Normal && saved.Mode != CharacterModes.Normal)
         {
-            chara->SetMode(saved.Mode, saved.ModeParam);
+            logger.LogDebug("Emote sound restart for {who}: emote {emote} did not start, mode stays normal (was {mode}); not set back", who, emoteId, saved.Mode);
         }
         else if (chara->Mode == saved.Mode && chara->ModeParam != saved.ModeParam)
         {
@@ -148,6 +160,7 @@ public static class EmoteSoundRestart
     {
         if (address == nint.Zero) return false;
         var chara = (Character*)address;
+        if (IsLocalPlayer(chara)) return false;
         return chara->Mode is (CharacterModes.EmoteLoop or CharacterModes.InPositionLoop) && chara->EmoteController.EmoteId != 0
             && !PoseBlocked(chara); // a sitting or posed character is not "restartable": a sound-only change redraws them instead
     }
@@ -157,6 +170,11 @@ public static class EmoteSoundRestart
         if (address == nint.Zero) return false;
 
         var chara = (Character*)address;
+        if (IsLocalPlayer(chara))
+        {
+            logger.LogDebug("Emote sound restart for {who}: skipped, this is the local player", who);
+            return false;
+        }
         var mode = chara->Mode;
         var emoteId = chara->EmoteController.EmoteId;
         if (mode is not (CharacterModes.EmoteLoop or CharacterModes.InPositionLoop) || emoteId == 0)
@@ -180,7 +198,7 @@ public static class EmoteSoundRestart
         };
         option.VirtualTable = EmoteController.PlayEmoteOption.StaticVirtualTablePointer;
         var ok = chara->EmoteController.PlayEmote(emoteId, &option);
-        RestorePose(chara, saved, !ok);
+        RestorePose(logger, chara, saved, !ok, who, emoteId);
         logger.LogInformation("Emote sound restart for {who}: replayed emote {emote} (mode {mode}), result {ok}", who, emoteId, mode, ok);
         return ok;
     }
@@ -197,6 +215,7 @@ public static class EmoteSoundRestart
         saved = default;
         if (address == nint.Zero) return 0;
         var chara = (Character*)address;
+        if (IsLocalPlayer(chara)) return 0;
         var mode = chara->Mode;
         var emoteId = chara->EmoteController.EmoteId;
         if (mode is not (CharacterModes.EmoteLoop or CharacterModes.InPositionLoop) || emoteId == 0) return 0;
@@ -213,14 +232,20 @@ public static class EmoteSoundRestart
         return emoteId;
     }
 
-    /// <summary>Full restart, step 2: plays the emote from the start (intro included, so its VFX and sounds spawn again).</summary>
-    public static unsafe bool PlayEmoteFromStart(ILogger logger, nint address, string who, ushort emoteId, ulong target, PoseSnapshot saved)
+    /// <summary>
+    /// Full restart, step 2: plays the emote from the start (intro included, so its VFX and sounds spawn again).
+    /// <paramref name="poseSkipped"/> is true when the guard after the stop skipped the play (1.15.6.413, 412 audit INFO-1).
+    /// </summary>
+    public static unsafe bool PlayEmoteFromStart(ILogger logger, nint address, string who, ushort emoteId, ulong target, PoseSnapshot saved, out bool poseSkipped)
     {
+        poseSkipped = false;
         if (address == nint.Zero || emoteId == 0) return false;
         var chara = (Character*)address;
+        if (IsLocalPlayer(chara)) return false;
         // 1.15.6.412: the guard again, after the gap since the stop (a pose or an in-position mode set by the game meanwhile).
         if (PoseBlocked(chara, emoteId))
         {
+            poseSkipped = true;
             logger.LogDebug("Emote sound restart for {who}: skipped playing emote {emote} after the stop, pose {pose} / cpose {cpose} / mode {mode} would be reset", who, emoteId, chara->EmoteController.CurrentPoseType, chara->EmoteController.CPoseState, chara->Mode);
             return false;
         }
@@ -232,7 +257,7 @@ public static class EmoteSoundRestart
         };
         option.VirtualTable = EmoteController.PlayEmoteOption.StaticVirtualTablePointer;
         var ok = chara->EmoteController.PlayEmote(emoteId, &option);
-        RestorePose(chara, saved, !ok);
+        RestorePose(logger, chara, saved, !ok, who, emoteId);
         logger.LogInformation("Emote sound restart for {who}: restarted emote {emote} from the start, result {ok}", who, emoteId, ok);
         return ok;
     }

@@ -9,6 +9,8 @@ public sealed class UsageSession
     public double DurationSeconds { get; set; }
     public long Downloaded { get; set; }
     public long Uploaded { get; set; }
+    /// <summary>1.15.6.413: how many distinct files the upload check found already on the server during this session (not uploaded, so not in <see cref="Uploaded"/>). 0 in older files.</summary>
+    public int SkippedFiles { get; set; }
 }
 
 /// <summary>Fork: download/upload totals for one calendar month (local time, key "yyyy-MM").</summary>
@@ -17,6 +19,15 @@ public sealed class UsageMonth
     public string Month { get; set; } = string.Empty;
     public long Downloaded { get; set; }
     public long Uploaded { get; set; }
+    /// <summary>
+    /// 1.15.6.413: short keys (first 12 characters of the upper-case hash) of the distinct files the upload check found already on
+    /// the server this month. Their number is shown next to the uploaded bytes. Missing in files written before 413.
+    /// </summary>
+    public HashSet<string> SkippedKeys { get; set; } = new(StringComparer.Ordinal);
+
+    /// <summary>Distinct files found already on the server this month.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int SkippedFiles => SkippedKeys?.Count ?? 0;
 }
 
 /// <summary>Fork: transfer-usage.json layout since the monthly totals (older files are a bare session list and are migrated on load).</summary>
@@ -53,12 +64,20 @@ public static class TransferUsage
     private static long _up;
     private static string _path = string.Empty;
     private static long _version;
+    // 1.15.6.413: distinct files the upload check found already on the server this session, and files this session really uploaded.
+    private static readonly HashSet<string> SkippedThisSession = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> SentThisSession = new(StringComparer.Ordinal);
+
+    /// <summary>Most skipped-file keys kept per month (about 13 bytes each in the file); beyond that the month's count stays at the limit.</summary>
+    public const int MaxSkippedKeysPerMonth = 20000;
 
     /// <summary>Changes whenever anything was counted; the UI rebuilds its cached arrays only when this moves.</summary>
     public static long Version => Interlocked.Read(ref _version);
     public static DateTimeOffset SessionStart { get { lock (Lock) return _start; } }
     public static long SessionDownloaded => Interlocked.Read(ref _down);
     public static long SessionUploaded => Interlocked.Read(ref _up);
+    /// <summary>Distinct files the upload check found already on the server in this session.</summary>
+    public static int SessionSkippedFiles { get { lock (Lock) return SkippedThisSession.Count; } }
 
     public static void Init(string configDirectory)
     {
@@ -66,6 +85,8 @@ public static class TransferUsage
         {
             _path = Path.Combine(configDirectory, FileName);
             _start = DateTimeOffset.UtcNow;
+            SkippedThisSession.Clear();
+            SentThisSession.Clear();
             try
             {
                 if (File.Exists(_path))
@@ -100,6 +121,9 @@ public static class TransferUsage
                                 var t = Month(m.Month);
                                 t.Downloaded += Math.Max(0, m.Downloaded);
                                 t.Uploaded += Math.Max(0, m.Uploaded);
+                                if (m.SkippedKeys != null)
+                                    foreach (var k in m.SkippedKeys.Where(k => !string.IsNullOrEmpty(k)))
+                                        if (t.SkippedKeys.Count < MaxSkippedKeysPerMonth) t.SkippedKeys.Add(k);
                             }
                         }
                     }
@@ -169,6 +193,59 @@ public static class TransferUsage
         }
     }
 
+    /// <summary>The first 12 characters of the upper-case hash: enough to tell files apart, short enough to keep a month's list small.</summary>
+    internal static string SkippedKey(string hash)
+    {
+        var h = hash.Trim().ToUpperInvariant();
+        return h.Length > 12 ? h.Substring(0, 12) : h;
+    }
+
+    /// <summary>
+    /// 1.15.6.413: the upload check found these files already on the server, so nothing was sent for them. They are counted as
+    /// distinct files, once per month and once per session however often they are checked again. A file this session really
+    /// uploaded is not counted. Returns true when a new file was counted.
+    /// </summary>
+    public static bool AddSkippedUploads(IEnumerable<string> hashes)
+    {
+        var added = false;
+        lock (Lock)
+        {
+            var month = Month(MonthKey(DateTimeOffset.Now));
+            foreach (var hash in hashes)
+            {
+                if (string.IsNullOrWhiteSpace(hash)) continue;
+                var key = SkippedKey(hash);
+                if (SentThisSession.Contains(key)) continue;
+                if (SkippedThisSession.Count < MaxSkippedKeysPerMonth && SkippedThisSession.Add(key)) added = true;
+                if (month.SkippedKeys.Count < MaxSkippedKeysPerMonth && month.SkippedKeys.Add(key)) added = true;
+            }
+            if (added)
+            {
+                TrimMonths();
+                _version++;
+            }
+        }
+        return added;
+    }
+
+    /// <summary>1.15.6.413: this file was really uploaded now, so it is not "already on the server" (removed from this month's and session's count).</summary>
+    public static void NoteUploaded(string hash)
+    {
+        if (string.IsNullOrWhiteSpace(hash)) return;
+        lock (Lock)
+        {
+            var key = SkippedKey(hash);
+            SentThisSession.Add(key);
+            var removed = SkippedThisSession.Remove(key);
+            if (Month(MonthKey(DateTimeOffset.Now)).SkippedKeys.Remove(key)) removed = true;
+            if (removed) _version++;
+        }
+    }
+
+    /// <summary>" (148 files already on server)" for a positive count, otherwise empty. Shown after the uploaded bytes.</summary>
+    public static string SkippedSuffix(int files)
+        => files > 0 ? $" ({files:N0} file{(files == 1 ? string.Empty : "s")} already on server)" : string.Empty;
+
     /// <summary>Copies the per-minute history (oldest first, in MiB) into the given arrays; returns the number of minutes.</summary>
     public static int CopyMinutes(float[] downMiB, float[] upMiB)
     {
@@ -187,7 +264,10 @@ public static class TransferUsage
     }
 
     /// <summary>Totals for the last <paramref name="count"/> calendar months (oldest first, current month last, local time); missing months are zero.</summary>
-    public static void CopyMonths(long[] down, long[] up, DateTime[] month, int count)
+    public static void CopyMonths(long[] down, long[] up, DateTime[] month, int count) => CopyMonths(down, up, null, month, count);
+
+    /// <summary>Same, also with how many distinct files the upload check found already on the server in each month (<paramref name="skipped"/> may be null).</summary>
+    public static void CopyMonths(long[] down, long[] up, int[]? skipped, DateTime[] month, int count)
     {
         var first = DateTime.Now;
         first = new DateTime(first.Year, first.Month, 1).AddMonths(-(count - 1));
@@ -197,8 +277,8 @@ public static class TransferUsage
             {
                 var d = first.AddMonths(k);
                 month[k] = d;
-                if (Months.TryGetValue(d.ToString("yyyy-MM", System.Globalization.CultureInfo.InvariantCulture), out var m)) { down[k] = m.Downloaded; up[k] = m.Uploaded; }
-                else { down[k] = 0; up[k] = 0; }
+                if (Months.TryGetValue(d.ToString("yyyy-MM", System.Globalization.CultureInfo.InvariantCulture), out var m)) { down[k] = m.Downloaded; up[k] = m.Uploaded; if (skipped != null) skipped[k] = m.SkippedFiles; }
+                else { down[k] = 0; up[k] = 0; if (skipped != null) skipped[k] = 0; }
             }
         }
     }
@@ -220,6 +300,7 @@ public static class TransferUsage
         DurationSeconds = (DateTimeOffset.UtcNow - _start).TotalSeconds,
         Downloaded = _down,
         Uploaded = _up,
+        SkippedFiles = SkippedThisSession.Count,
     };
 
     /// <summary>Writes the history with the current session as the newest entry (sessions with no traffic are not kept).</summary>
@@ -231,12 +312,12 @@ public static class TransferUsage
         {
             if (string.IsNullOrEmpty(_path)) return;
             var list = new List<UsageSession>(History);
-            if (_down > 0 || _up > 0) list.Add(Current());
+            if (_down > 0 || _up > 0 || SkippedThisSession.Count > 0) list.Add(Current());
             if (list.Count > MaxSessions) list.RemoveRange(0, list.Count - MaxSessions);
             json = JsonSerializer.Serialize(new UsageFile
             {
                 Sessions = list,
-                Months = Months.Values.Select(m => new UsageMonth { Month = m.Month, Downloaded = m.Downloaded, Uploaded = m.Uploaded }).ToList(),
+                Months = Months.Values.Select(m => new UsageMonth { Month = m.Month, Downloaded = m.Downloaded, Uploaded = m.Uploaded, SkippedKeys = new HashSet<string>(m.SkippedKeys, StringComparer.Ordinal) }).ToList(),
             });
             path = _path;
         }
@@ -265,6 +346,8 @@ public static class TransferUsage
             _minute = 0;
             _down = 0;
             _up = 0;
+            SkippedThisSession.Clear();
+            SentThisSession.Clear();
             _version++;
         }
         Save();

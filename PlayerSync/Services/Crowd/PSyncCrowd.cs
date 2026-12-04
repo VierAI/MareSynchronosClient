@@ -23,7 +23,16 @@ public static class PSyncCrowd
     public static string BudgetModeText { get; internal set; } = "Off";
     public static long BudgetCapBytes { get; internal set; } = -1;
     public static long BudgetUsedBytes { get; internal set; } = -1;
+    /// <summary>1.15.6.418: the cap Auto is using right now (before the crowded cap), or -1 when Auto is not running or unavailable.</summary>
+    public static long BudgetAutoCapBytes { get; internal set; } = -1;
+    /// <summary>1.15.6.418: why Auto cannot be used while it is selected and running (empty otherwise); the manual cap is in use then.</summary>
+    public static string BudgetAutoUnavailable { get; internal set; } = string.Empty;
     public static int BudgetHeldCount => BudgetHeldSince.Count;
+
+    private static int s_budgetEvaluationRequested;
+    /// <summary>1.15.6.418: the settings screen's Apply button asks for one budget evaluation on the next tick (instead of waiting for the 3 s timer).</summary>
+    public static void RequestBudgetEvaluation() => Volatile.Write(ref s_budgetEvaluationRequested, 1);
+    internal static bool TakeBudgetEvaluationRequest() => Interlocked.Exchange(ref s_budgetEvaluationRequested, 0) == 1;
 
     /// <summary>1.15.5.1218 (audit M2): matches the UID only. Vanity IDs are resolved to a UID when an entry is added.</summary>
     public static bool IsBlocked(string uid)
@@ -45,7 +54,7 @@ public static class PSyncCrowd
     /// <summary>N1b: PlayerSync UIDs are 10 characters of A-Z and 0-9.</summary>
     public static bool LooksLikeUid(string s) => s.Length == 10 && s.All(ch => (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'));
 
-    public static float DistanceOf(string uid) => Distances.TryGetValue(uid, out var d) ? d : float.MaxValue;
+    public static float DistanceOf(string uid) => Distances.TryGetValue(uid, out var d) && float.IsFinite(d) ? d : float.MaxValue;
 
     /// <summary>Same tier function as the download queue (one source of truth).</summary>
     public static int TierOf(Pair pair) => DownloadPriorityQueue.Instance?.GetTier(pair) ?? PriorityTiers.Everyone;

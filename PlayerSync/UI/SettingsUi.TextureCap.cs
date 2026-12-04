@@ -20,7 +20,8 @@ public partial class SettingsUi
         ImGuiHelpers.ScaledDummy(2);
         UiSharedService.TextWrapped("Shrinks other players' textures that are only used on physically small models (rings, earrings, nails...). "
             + "Each size below is its own switch with its own model size in cm (the longest side of the model's bounding box; a texture shared by several models uses the largest one). "
-            + "Textures that can't be tied to a modded model, index/ID maps, VFX and UI are never changed.");
+            + "A separate option also reduces any of their textures above 4K down to 4K. Your own textures are never changed. "
+            + "Index/ID maps, VFX and UI are never changed.");
         UiSharedService.ColorTextWrapped("Smaller copies are made in the background by dropping mip levels (no recompression) and are used from the next time that player is applied. Original files are never changed.", ImGuiColors.DalamudYellow);
         ImGui.Dummy(new Vector2(6));
 
@@ -29,7 +30,18 @@ public partial class SettingsUi
         {
             cfg.TextureCapEnabled = enabled;
             VierAIConfigStore.MarkDirty();
+            TextureCapService.Instance?.NotifySettingsChanged();
         }
+
+        // 1.15.6.416: independent of the size/cm tiers (not greyed out when the cap is off).
+        var clamp4k = cfg.TextureCapClamp4K;
+        if (ImGui.Checkbox("Clamp >4k to 4k", ref clamp4k))
+        {
+            cfg.TextureCapClamp4K = clamp4k;
+            VierAIConfigStore.MarkDirty();
+            TextureCapService.Instance?.NotifySettingsChanged();
+        }
+        _uiShared.DrawHelpText("Textures larger than 4096 px on either side are downscaled to 4096 to save VRAM, keeping their aspect ratio (same method as the sizes below). This runs even when the size cap is off, and even on models too large for any size. A smaller size that is switched on still applies. Your own textures are never changed.");
 
         using (ImRaii.Disabled(!cfg.TextureCapEnabled))
         using (ImRaii.PushIndent())
@@ -64,17 +76,23 @@ public partial class SettingsUi
             {
                 cfg.SetTextureCapTiers(tiers);
                 VierAIConfigStore.MarkDirty();
+                TextureCapService.Instance?.NotifySettingsChanged();
             }
             UiSharedService.TextWrapped("When a model matches several sizes, the smallest px that is switched on is used. Models larger than every switched-on size are not capped.");
 
+            // 1.15.6.416: label is "N px max for eye textures"; the dropdown itself shows only the px number. Values and config are unchanged.
             var eye = Array.IndexOf(CapSizes, cfg.TextureCapEyeFloorPx);
             if (eye < 0) eye = 3;
-            ImGui.SetNextItemWidth(100 * ImGuiHelpers.GlobalScale);
-            if (ImGui.Combo("Minimum size for eye textures", ref eye, CapLabels, CapLabels.Length))
+            ImGui.SetNextItemWidth(70 * ImGuiHelpers.GlobalScale);
+            if (ImGui.Combo("##texcapEyeFloor", ref eye, CapLabels, CapLabels.Length))
             {
                 cfg.TextureCapEyeFloorPx = CapSizes[eye];
                 VierAIConfigStore.MarkDirty();
+                TextureCapService.Instance?.NotifySettingsChanged();
             }
+            ImGui.SameLine();
+            ImGui.TextUnformatted("px max for eye textures");
+            _uiShared.DrawHelpText("Other players' eye textures larger than this size on their longest side are reduced to it, keeping their aspect ratio (same method as the sizes above). Eye textures already at or under this size are left alone. The size tiers never shrink eyes; this setting is the only cap on them. Your own textures are never changed.");
 
             ImGui.Dummy(new Vector2(4));
             ImGui.TextUnformatted("Exempt UIDs/aliases (players in the performance override list are also exempt):");

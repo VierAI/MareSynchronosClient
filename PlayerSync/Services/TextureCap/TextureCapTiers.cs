@@ -10,6 +10,9 @@ public static class TextureCapTiers
 {
     public static readonly int[] Sizes = [256, 512, 1024, 2048];
 
+    /// <summary>1.15.6.416: longest side after the optional 4K clamp. Distinct from the tier sizes, so cache keys cannot collide.</summary>
+    public const int Clamp4KPx = 4096;
+
     public const float MinCm = 0.1f;
     public const float MaxCm = 500f;
 
@@ -35,6 +38,27 @@ public static class TextureCapTiers
             if (best == 0 || t.Px < best) best = t.Px;
         }
         return best;
+    }
+
+    /// <summary>
+    /// 1.15.6.416: combine a tier cap with the optional 4K clamp. The clamp applies even when no tier matches (tierCap is 0).
+    /// A smaller (tighter) tier still wins. 0 = no cap.
+    /// </summary>
+    public static int ApplyClamp4K(int tierCap, bool clamp4K)
+    {
+        if (!clamp4K) return tierCap;
+        return tierCap <= 0 ? Clamp4KPx : Math.Min(tierCap, Clamp4KPx);
+    }
+
+    /// <summary>
+    /// 1.15.6.419: the eye setting is a maximum, not a floor. Eyes ignore the size tiers. When the size cap is on, their cap
+    /// is exactly <paramref name="eyeMaxPx"/> (at most 4096, so the 4K clamp is already satisfied). When the size cap is off,
+    /// this returns the incoming cap (usually 0) so only the 4K clamp may still apply.
+    /// </summary>
+    public static int ApplyEyeMax(int tierCap, bool isEye, bool sizeCapEnabled, int eyeMaxPx)
+    {
+        if (!isEye || !sizeCapEnabled) return tierCap;
+        return eyeMaxPx > 0 ? eyeMaxPx : tierCap;
     }
 
     /// <summary>A texture is only reduced when its longest side is above the cap (never enlarged).</summary>

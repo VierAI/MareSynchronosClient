@@ -96,6 +96,13 @@ public sealed class TextureSizeClassifier
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in gamePathToFile) map[kv.Key.Replace('\\', '/')] = kv.Value;
 
+        // 1.15.6.419 (416 audit L-2): when only the 4K clamp is on, skip model/material parsing. Read each .tex header
+        // and only cap files whose longest side is above 4096. Protected maps are left alone.
+        if (!cfg.TextureCapEnabled && cfg.TextureCapClamp4K)
+            return ClassifyClampOnly(map, ct);
+        if (!cfg.TextureCapEnabled)
+            return [];
+
         var mtrlByName = map.Keys.Where(k => k.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
             .GroupBy(k => k[(k.LastIndexOf('/') + 1)..], StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
@@ -164,16 +171,74 @@ public sealed class TextureSizeClassifier
             var blockedPath = paths.FirstOrDefault(blocked.Contains);
             if (blockedPath != null)
             {
-                result.Add(new TextureDecision(hash, group.Key, 0, 0, false, texReason.GetValueOrDefault(blockedPath, "blocked")));
+                var blockedReason = texReason.GetValueOrDefault(blockedPath, "blocked");
+                var protectedPath = paths.Exists(IsProtected);
+                // Unowned textures still use VRAM: the 4K clamp applies unless the file is a protected map/VFX/UI texture.
+                var blockedCap = (!protectedPath && cfg.TextureCapClamp4K) ? TextureCapTiers.Clamp4KPx : 0;
+                result.Add(new TextureDecision(hash, group.Key, blockedCap, 0, false,
+                    blockedCap > 0 ? "clamped to 4K" : blockedReason));
                 continue;
             }
             var largest = paths.Max(p => texLargest[p]);
             var eye = paths.Exists(eyes.Contains);
-            var cap = CapFor(largest, cfg);
-            if (cap > 0 && eye && cap < cfg.TextureCapEyeFloorPx) cap = cfg.TextureCapEyeFloorPx;
-            result.Add(new TextureDecision(hash, group.Key, cap, largest, eye, cap > 0 ? "capped by model size" : "model too large for a cap"));
+            // Tiers only apply when the size cap is on; eyes ignore the tiers and use the eye max instead (1.15.6.419).
+            var cap = cfg.TextureCapEnabled ? CapFor(largest, cfg) : 0;
+            cap = TextureCapTiers.ApplyEyeMax(cap, eye, cfg.TextureCapEnabled, cfg.TextureCapEyeFloorPx);
+            cap = TextureCapTiers.ApplyClamp4K(cap, cfg.TextureCapClamp4K);
+            var reason = eye && cfg.TextureCapEnabled && cap > 0 ? "capped as an eye texture"
+                : cap == TextureCapTiers.Clamp4KPx && cfg.TextureCapClamp4K && (cfg.TextureCapEnabled ? CapFor(largest, cfg) : 0) == 0
+                ? "clamped to 4K"
+                : cap > 0 ? "capped by model size" : "model too large for a cap";
+            result.Add(new TextureDecision(hash, group.Key, cap, largest, eye, reason));
         }
 
+        // 1.15.6.416: when the 4K clamp is on, also cover received .tex files the tiers never saw (not tied to a modded
+        // model). Index/ID, VFX, UI and shared textures stay untouched, same as the tiers.
+        if (cfg.TextureCapClamp4K)
+        {
+            var already = new HashSet<string>(result.Select(d => d.Hash), StringComparer.OrdinalIgnoreCase);
+            foreach (var group in map.Where(kv => kv.Key.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
+                         .GroupBy(kv => kv.Value, StringComparer.OrdinalIgnoreCase))
+            {
+                var hash = HashOf(group.Key);
+                if (hash == null || already.Contains(hash)) continue;
+                var paths = group.Select(g => g.Key).ToList();
+                if (paths.Exists(IsProtected))
+                {
+                    result.Add(new TextureDecision(hash, group.Key, 0, 0, false, "index/ID, VFX/UI or shared texture"));
+                    continue;
+                }
+                result.Add(new TextureDecision(hash, group.Key, TextureCapTiers.Clamp4KPx, 0, false, "clamped to 4K"));
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>4K-clamp-only: no model or material I/O. Header dimensions first; textures already within 4096 are left alone.</summary>
+    private List<TextureDecision> ClassifyClampOnly(Dictionary<string, string> map, CancellationToken ct)
+    {
+        var result = new List<TextureDecision>();
+        foreach (var group in map.Where(kv => kv.Key.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
+                     .GroupBy(kv => kv.Value, StringComparer.OrdinalIgnoreCase))
+        {
+            ct.ThrowIfCancellationRequested();
+            var hash = HashOf(group.Key);
+            if (hash == null) continue;
+            var paths = group.Select(g => g.Key).ToList();
+            if (paths.Exists(IsProtected))
+            {
+                result.Add(new TextureDecision(hash, group.Key, 0, 0, false, "index/ID, VFX/UI or shared texture"));
+                continue;
+            }
+            if (!TexMipTrimmer.TryReadHeader(group.Key, out var header)
+                || !TextureCapTiers.NeedsReduction(header.Width, header.Height, TextureCapTiers.Clamp4KPx))
+            {
+                result.Add(new TextureDecision(hash, group.Key, 0, 0, false, "already within 4K"));
+                continue;
+            }
+            result.Add(new TextureDecision(hash, group.Key, TextureCapTiers.Clamp4KPx, 0, false, "clamped to 4K"));
+        }
         return result;
     }
 }

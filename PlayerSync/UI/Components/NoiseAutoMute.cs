@@ -55,8 +55,8 @@ internal static class NoiseAutoMute
 
     /// <summary>You changed this pair's mute by hand this session (any manual unmute counts). Until the plugin reloads the
     /// blacklist is off for them: they are not auto-muted for a blacklisted sound and their blacklisted sound files are not
-    /// silenced (1.15.6.208: blacklisted sounds play normally after a manual unmute, and the whole player is not auto-muted
-    /// again until the plugin reloads).</summary>
+    /// silenced (owner, 2026-11-17: "Blacklisted sounds play normally after a manual unmute" and "Stop auto-muting that whole
+    /// player until the plugin reloads").</summary>
     public static bool IsManuallyOverridden(string uid)
     {
         lock (Lock) return s_manualOverride.Contains(uid);

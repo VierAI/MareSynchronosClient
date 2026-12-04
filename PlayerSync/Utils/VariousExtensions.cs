@@ -1,4 +1,4 @@
-﻿using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Game.ClientState.Objects.Types;
 using MareSynchronos.API.Data;
 using MareSynchronos.API.Data.Enum;
 using MareSynchronos.PlayerData.Pairs;
@@ -8,7 +8,7 @@ using System.Text.Json;
 
 namespace MareSynchronos.Utils;
 
-public static class VariousExtensions
+public static partial class VariousExtensions
 {
     public static string ToByteString(this int bytes, bool addSuffix = true)
     {
@@ -96,7 +96,7 @@ public static class VariousExtensions
     }
 
     public static Dictionary<ObjectKind, HashSet<PlayerChanges>> CheckUpdatedData(this CharacterData newData, Guid applicationBase,
-        CharacterData? oldData, ILogger logger, PairHandler cachedPlayer, bool forceApplyCustomization, bool forceApplyMods)
+        CharacterData? oldData, ILogger logger, PairHandler cachedPlayer, bool forceApplyCustomization, bool forceApplyMods, bool diag = true)
     {
         oldData ??= new CharacterData();
 
@@ -107,6 +107,10 @@ public static class VariousExtensions
         foreach (var objectKind in objectKinds)
         {
             var changes = new HashSet<PlayerChanges>();
+            bool? differentFace = null, differentHair = null, differentTail = null, differentTransients = null;
+            var soundOnlyTransients = false;
+            var filesDiffered = false;
+            var arrivalMismatch = false;
 
             oldData.FileReplacements.TryGetValue(objectKind, out var existingFileReplacements);
             newData.FileReplacements.TryGetValue(objectKind, out var newFileReplacements);
@@ -120,6 +124,7 @@ public static class VariousExtensions
 
             if (hasNewButNotOldFileReplacements || hasOldButNotNewFileReplacements || hasNewButNotOldGlamourerData || hasOldButNotNewGlamourerData)
             {
+                arrivalMismatch = true;
                 logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Some new data arrived: NewButNotOldFiles:{hasNewButNotOldFileReplacements},"
                         + " OldButNotNewFiles:{hasOldButNotNewFileReplacements}, NewButNotOldGlam:{hasNewButNotOldGlamourerData}, OldButNotNewGlam:{hasOldButNotNewGlamourerData}) => {change}, {change2}",
                         applicationBase, cachedPlayer, objectKind, hasNewButNotOldFileReplacements, hasOldButNotNewFileReplacements,
@@ -133,6 +138,7 @@ public static class VariousExtensions
             {
                 if (existingFileReplacements != null && newFileReplacements != null && (forceApplyMods || !existingFileReplacements.SequenceEqual(newFileReplacements, comparer)))
                 {
+                    filesDiffered = true;
                     logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (FileReplacements not equal) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.ModFiles);
 
                     changes.Add(PlayerChanges.ModFiles);
@@ -149,12 +155,12 @@ public static class VariousExtensions
                         logger.LogTrace("[BASE-{appbase}] ExistingFace: {of}, NewFace: {fc}; ExistingHair: {eh}, NewHair: {nh}; ExistingTail: {et}, NewTail: {nt}; ExistingTransient: {etr}, NewTransient: {ntr}",
                                 applicationBase, existingFace.Count, newFace.Count, existingHair.Count, newHair.Count, existingTail.Count, newTail.Count, existingTransients.Count, newTransients.Count);
 
-                        var differentFace = !existingFace.SequenceEqual(newFace, comparer);
-                        var differentHair = !existingHair.SequenceEqual(newHair, comparer);
-                        var differentTail = !existingTail.SequenceEqual(newTail, comparer);
-                        var differentTransients = !existingTransients.SequenceEqual(newTransients, comparer);
+                        differentFace = !existingFace.SequenceEqual(newFace, comparer);
+                        differentHair = !existingHair.SequenceEqual(newHair, comparer);
+                        differentTail = !existingTail.SequenceEqual(newTail, comparer);
+                        differentTransients = !existingTransients.SequenceEqual(newTransients, comparer);
 
-                        if (differentFace || differentHair || differentTail || differentTransients)
+                        if (differentFace == true || differentHair == true || differentTail == true || differentTransients == true)
                         {
                             // 1.15.6.406: a .scd-only FileReplacements change is a transient and used to force a
                             // full Penumbra RedrawType.Redraw, which unloads the character for a second or two.
@@ -162,10 +168,11 @@ public static class VariousExtensions
                             // play resolves through Penumbra's resource hooks. Skip the redraw when only .scd
                             // transients differ (setting, on by default in internal builds). Face/hair/tail or
                             // any non-sound transient (VFX, animation, etc.) still redraws.
-                            var skipSoundOnly = !differentFace && !differentHair && !differentTail
-                                && differentTransients
+                            soundOnlyTransients = IsSoundOnlyReplacementDiff(existingTransients, newTransients, comparer);
+                            var skipSoundOnly = differentFace != true && differentHair != true && differentTail != true
+                                && differentTransients == true
                                 && VierAIConfigStore.Current.SkipRedrawOnSoundOnlyChanges
-                                && IsSoundOnlyReplacementDiff(existingTransients, newTransients, comparer);
+                                && soundOnlyTransients;
 
                             if (skipSoundOnly)
                             {
@@ -270,6 +277,27 @@ public static class VariousExtensions
                     logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Diff petnames data) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.PetNames);
 
                     changes.Add(PlayerChanges.PetNames);
+                }
+
+                // 1.15.6.413: internal-only apply diagnostics (public build drops the call and its text).
+                // 1.15.6.414 (413 audit L-2): Player only (inside this block), after both the arrival-mismatch branch and the
+                // file-diff branch, labelled with the kind and object index; the invalid-state precheck passes diag: false.
+                if (diag && changes.Count > 0)
+                {
+                    PSyncRedrawDiagApply(logger, applicationBase, objectKind, cachedPlayer?.CharacterHandler?.PSyncObjectIndex ?? -1,
+                        existingFileReplacements, newFileReplacements, comparer,
+                        differentFace, differentHair, differentTail, differentTransients, soundOnlyTransients,
+                        filesDiffered, arrivalMismatch, forceApplyMods, forceApplyCustomization,
+                        VierAIConfigStore.Current.SkipRedrawOnSoundOnlyChanges,
+                        oldData.ManipulationData, newData.ManipulationData,
+                        existingGlamourerData, newGlamourerData,
+                        oldData.HeelsData, newData.HeelsData,
+                        oldCustomizePlusData, newCustomizePlusData,
+                        oldData.HonorificData, newData.HonorificData,
+                        oldData.MoodlesData, newData.MoodlesData,
+                        oldLociData, newLociData,
+                        oldData.PetNamesData, newData.PetNamesData,
+                        changes);
                 }
             }
 
@@ -397,4 +425,28 @@ public static class VariousExtensions
 
         return ((FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)gameObject.Address)->ObjectIndex;
     }
+
+    /// <summary>
+    /// 1.15.6.413: internal apply diagnostics for why a change skipped or forced a redraw.
+    /// A partial method, so a public build drops the method and every call with its argument text.
+    /// </summary>
+    static partial void PSyncRedrawDiagApply(
+        ILogger logger,
+        Guid applicationBase,
+        ObjectKind objectKind,
+        int objectIndex,
+        List<FileReplacementData>? existing,
+        List<FileReplacementData>? updated,
+        PlayerData.Data.FileReplacementDataComparer comparer,
+        bool? differentFace, bool? differentHair, bool? differentTail, bool? differentTransients, bool soundOnlyTransients,
+        bool filesDiffered, bool arrivalMismatch, bool forceApplyMods, bool forceApplyCustomization, bool skipSetting,
+        string? oldManip, string? newManip,
+        string? oldGlam, string? newGlam,
+        string? oldHeels, string? newHeels,
+        string? oldCustomize, string? newCustomize,
+        string? oldHonorific, string? newHonorific,
+        string? oldMoodles, string? newMoodles,
+        string? oldLoci, string? newLoci,
+        string? oldPetNames, string? newPetNames,
+        HashSet<PlayerChanges> changes);
 }

@@ -673,6 +673,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         Interlocked.Increment(ref _psyncApplyInFlight); // L1d: force re-download waits for this
         PSyncGlobalApplyStart(); // 1.15.6.215: compaction waits while any apply runs
         PSyncOnApplyStart(characterData.DataHash.Value); // 1.15.6.216: cancel a pending auto-fix check; count a requested auto-fix try
+        SoundOnlyVerifier.Shared.Supersede(Pair.ContendId); // 1.15.6.414: a newer apply ends an older sound-only wait (no redraw from it)
         try
         {
 
@@ -817,8 +818,9 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             Logger.LogDebug("[BASE-{appBase}] Received data but player was in invalid state, charaHandlerIsNull: {charaIsNull}, playerPointerIsNull: {ptrIsNull}",
                 applicationBase, _charaHandler == null, !Pair.IsVisible);
 
+            // 1.15.6.414 (413 audit L-2): this precheck is not an apply, so it does not write a RedrawDiag apply line.
             var hasDiffMods = characterData.CheckUpdatedData(applicationBase, cachedData, Logger,
-                Pair.CachedPlayer!, forceApplyCustomization, forceApplyMods: false)
+                Pair.CachedPlayer!, forceApplyCustomization, forceApplyMods: false, diag: false)
                 .Any(p => p.Value.Contains(PlayerChanges.ModManip) || p.Value.Contains(PlayerChanges.ModFiles));
 
             _forceApplyMods = hasDiffMods || _forceApplyMods || (!Pair.IsVisible && !HasCachedData);
@@ -898,6 +900,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         // This is a huge check worth reviewing, this builds tha actual "changes" to apply. This dictionary gets passed through 4 method calls before doing anything
         dataApplication.CharacterDataToUpdate = characterData.CheckUpdatedData(applicationBase, cachedData ?? new(), Logger, Pair.CachedPlayer!, forceApplyCustomization, _forceApplyMods);
         var charaDataToUpdate = dataApplication.CharacterDataToUpdate;
+        PSyncNoteSoundOnlyExpected(cachedData, characterData, charaDataToUpdate); // 1.15.6.414: the new .scd files the sound-only watchdog waits for
 
         if (_charaHandler != null && _forceApplyMods)
         {
@@ -1246,6 +1249,8 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             }
         }
 
+        if (_configService.Current.EnableValidationChecks) PSyncNotifySkippedBlocked(); // 1.15.6.415
+
         var totalTime = Stopwatch.GetElapsedTime(startTime).TotalMilliseconds;
         Logger.LogDebug("[BASE-{appBase}] Mod validation for {pair} took {totalTime:F3}ms", applicationBase, Pair.PairUIDName, totalTime);
     }
@@ -1537,7 +1542,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
 
         // 1.15.6.407: a sound-only change skips ForcedRedraw only when a looping emote can be
         // restarted from the start (so the new .scd actually plays). Otherwise promote to a redraw.
-        await MaybePromoteSoundOnlyRefreshAsync(characterChanges, changeGroup, objectKind, cancellationToken).ConfigureAwait(false);
+        await MaybePromoteSoundOnlyRefreshAsync(applicationId, characterChanges, changeGroup, objectKind, charaData.ManipulationData, cancellationToken).ConfigureAwait(false);
         // 1.15.6.408 (407 M1): promotion may add ForcedRedraw after the snapshot above was taken.
         // Refresh it so any later use of the ordered list sees the live set.
         orderedCharacterChanges = CharacterChangeSet.Order(characterChanges);
@@ -1620,6 +1625,18 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                                         IIpcCaller.GetIPCTimeToCompletion(() => _ipcManager.Penumbra.SetManipulationDataOnFramework(Logger, applicationId, penumbraCollection, 
                                             charaData.ManipulationData, Pair.UserData.UID), out penumbraSetManipTime);
                                         _frameworkTimings[objectKind][PlayerChanges.ModManip] = penumbraSetManipTime;
+                                    }
+                                    // 1.15.6.414 (DJ sound-only fix): Penumbra does not bump the collection's change counter for a
+                                    // files-only temp mod update, so the restarted emote would reuse its cached .tmb/.avfx and their
+                                    // old .scd. Re-send the meta mod with the same manipulation string (that bumps it) after the files.
+                                    var soundOnlyPlayerChanges = dataApplication.CharacterDataToUpdate.GetValueOrDefault(ObjectKind.Player);
+                                    if (SoundOnlyRefreshRule.ShouldResendMeta(soundOnlyPlayerChanges != null, updateModdedPaths, updateManip,
+                                            string.IsNullOrEmpty(charaData.ManipulationData), soundOnlyPlayerChanges ?? []))
+                                    {
+                                        _ipcManager.Penumbra.SetManipulationDataOnFramework(Logger, applicationId, penumbraCollection,
+                                            charaData.ManipulationData, Pair.UserData.UID);
+                                        Interlocked.Exchange(ref _psyncSoundOnlyMetaResent, 1);
+                                        Logger.LogDebug("[{applicationId}] Sound-only change for {pair}: meta mod re-sent after the files mod", applicationId, Pair.PairUIDName);
                                     }
                                     penumbraApplied = true;
                                 }
@@ -2285,6 +2302,8 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         try
         {
             Guid applicationId = Guid.NewGuid();
+            _psyncDisposed = true; // 1.15.6.415 (414 audit L-2)
+            SoundOnlyVerifier.Shared.Supersede(Pair.ContendId); // 415 (L-2): end a sound-only wait so it cannot reapply after dispose
             PSyncCancelAutoHeal(); // 1.15.6.215
             _dataApplicationCancellationTokenSource?.CancelDispose();
             _dataApplicationCancellationTokenSource = null;

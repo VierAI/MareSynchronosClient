@@ -1,7 +1,7 @@
 namespace MareSynchronos.WebAPI.Files;
 
 /// <summary>
-/// 1.15.6.213: per-tier slot split for transfers and pair loading (by design). Each of the five priority tiers
+/// 1.15.6.213: per-tier slot split for transfers and pair loading (owner's design). Each of the five priority tiers
 /// (<see cref="PriorityTiers"/>: listed, in-game friend, party/alliance, direct sync, everyone else) gets floor(total / 5)
 /// base slots (any remainder goes to the top tier). Lending cascades top-down: each tier lends half (rounded down) of what
 /// it has, including what it borrowed, to the tier below, so with 20 slots: 2 / 3 / 4 / 4 / 7.

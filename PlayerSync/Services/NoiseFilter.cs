@@ -55,7 +55,7 @@ public static class NoiseFilter
         VierAIConfigStore.MarkDirty();
     }
 
-    /// <summary>1.15.6.210: the whitelist wins when a file matches both lists (by design: the whitelist wins for that file).</summary>
+    /// <summary>1.15.6.210: the whitelist wins when a file matches both lists (owner: the whitelist wins for that file).</summary>
     public static NoiseFilterMatch Match(string? gamePathOrFile)
     {
         if (string.IsNullOrEmpty(gamePathOrFile)) return NoiseFilterMatch.None;

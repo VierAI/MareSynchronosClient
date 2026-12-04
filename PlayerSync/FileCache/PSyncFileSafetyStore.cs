@@ -1,3 +1,4 @@
+using Dalamud.Plugin;
 using MareSynchronos.PlayerData.Pairs;
 using MareSynchronos.Services;
 using MareSynchronos.Services.Mediator;
@@ -22,6 +23,9 @@ namespace PlayerSync.FileCache;
 /// 1.15.6.215: entries expire after 7 days (AddedTicks; a row without one gets "now" on first load), then the file is checked again on
 /// its next apply. A body model (chara/human/.../obj/body/) from a single crash is only a suspect (not blocked); a second crash with it
 /// blocks it. Settings lists the blocked files with the pairs they were skipped for, and each one can be unblocked on its own.
+/// 1.15.6.415: every model from a single crash is only a suspect; a second crash with the same file in flight blocks it. A crash the
+/// Dalamud crash log pins on another plugin skips the quarantine. Pre-415 single-crash blocks become suspects on start. Unblocking or
+/// clearing lets each pair's auto-fix try again (see CrashQuarantineRules.cs).
 /// </summary>
 public sealed class PSyncFileSafetyStore : IHostedService
 {
@@ -31,9 +35,8 @@ public sealed class PSyncFileSafetyStore : IHostedService
     // 1.15.6.215: which pairs had a blocked file skipped this session (hash -> game path and pair uid -> name), for the Settings list.
     private static readonly ConcurrentDictionary<string, SkipInfo> s_skipped = new(StringComparer.OrdinalIgnoreCase);
     public static readonly TimeSpan BadExpiry = TimeSpan.FromDays(7);
-    internal const string SuspectReasonPrefix = "crash suspect";
-    internal const string BodyModelMarkerPrefix = "~";
-    private const string CrashReason = "crash quarantine: the game closed while this file was being applied";
+    internal const string SuspectReasonPrefix = CrashQuarantineRule.SuspectReasonPrefix;
+    internal const string BodyModelMarkerPrefix = CrashQuarantineRule.BodyModelMarkerPrefix;
 
     public sealed record BadEntry(string Reason, long AddedTicks, string? SourcePairUid, string? GamePath);
 
@@ -50,10 +53,12 @@ public sealed class PSyncFileSafetyStore : IHostedService
     private readonly PairManager _pairManager;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly MareMediator _mediator;
+    private readonly IDalamudPluginInterface _pi;
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _mirrorLock = new(1, 1);
     private string? _mirrorPath;
+    private string? _foreignCulprit; // 1.15.6.417 (415 audit L-1): set when a foreign crash skipped the quarantine
     private long _clearedTicks;
 
     private sealed record MirrorEntry(string Hash, string? Reason, long AddedTicks, string? SourcePairUid);
@@ -69,8 +74,9 @@ public sealed class PSyncFileSafetyStore : IHostedService
     private readonly ConcurrentDictionary<string, long> _removed = new(StringComparer.OrdinalIgnoreCase);
 
     public PSyncFileSafetyStore(ILogger<PSyncFileSafetyStore> logger, IDatabaseProvider<FileCacheDbContext> db, PairManager pairManager,
-        DalamudUtilService dalamudUtil, MareMediator mediator)
+        DalamudUtilService dalamudUtil, MareMediator mediator, IDalamudPluginInterface pi)
     {
+        _pi = pi;
         _logger = logger;
         _db = db;
         _pairManager = pairManager;
@@ -88,6 +94,7 @@ public sealed class PSyncFileSafetyStore : IHostedService
         {
             MareSynchronos.PlayerData.Pairs.PairDataApplicationHandler.ForkRemoveVerifiedBad(hash);
             Instance?.DeleteRowAsync(hash, "expired");
+            OnUnblocked();
         }
         return false;
     }
@@ -139,6 +146,7 @@ public sealed class PSyncFileSafetyStore : IHostedService
             return true;
         }
         _logger.LogInformation("[FileSafety] unblocked one file ({hash}) from Settings", hash);
+        OnUnblocked();
 
         if (s_skipped.TryRemove(hash, out var skip))
         {
@@ -149,6 +157,13 @@ public sealed class PSyncFileSafetyStore : IHostedService
             }
         }
         return true;
+    }
+
+    /// <summary>1.15.6.415: the blocked list shrank, so auto-fix may try again and the next skip is reported again.</summary>
+    private static void OnUnblocked()
+    {
+        BlockedListGeneration.Bump();
+        BlockedNoticeLimiter.Shared.Reset();
     }
 
     private void DeleteRowAsync(string hash, string why)
@@ -278,22 +293,58 @@ public sealed class PSyncFileSafetyStore : IHostedService
                     }
                 }
 
-                // 1) quarantine hashes from apply markers left by an earlier session (the game died mid-apply)
+                // 0b) 1.15.6.415: pre-415 builds blocked every model after a single crash. Those rows (exactly the old reason text; a body
+                // model's "second crash" rows keep their block) become suspects: used again, blocked only if a second crash catches them.
+                await using (var migrate = connection.CreateCommand())
+                {
+                    migrate.CommandText = "UPDATE PSyncBadFiles SET Reason = $n WHERE Reason = $o;";
+                    migrate.Parameters.AddWithValue("$n", CrashQuarantineRule.MigratedSuspectReason);
+                    migrate.Parameters.AddWithValue("$o", CrashQuarantineRule.LegacySingleCrashReason);
+                    var downgraded = await migrate.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    if (downgraded > 0)
+                    {
+                        _logger.LogInformation("[FileSafety] {count} file(s) blocked after a single crash by an older build are now only suspects and will be used again", downgraded);
+                        OnUnblocked();
+                    }
+                }
+
+                // 1) apply markers left by an earlier session (the game died mid-apply): first crash = suspect, second = blocked
                 var markers = new List<(string Id, string Uid, string[] Hashes)>();
+                long newestMarkerTicks = 0;
                 await using (var command = connection.CreateCommand())
                 {
-                    command.CommandText = "SELECT ApplicationId, PairUid, MdlHashes FROM PSyncApplyMarkers WHERE SessionId <> $s;";
+                    command.CommandText = "SELECT ApplicationId, PairUid, MdlHashes, StartedTicks FROM PSyncApplyMarkers WHERE SessionId <> $s;";
                     command.Parameters.AddWithValue("$s", _sessionId);
                     await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
                     while (await reader.ReadAsync(ct).ConfigureAwait(false))
                     {
                         markers.Add((reader.GetString(0), reader.GetString(1),
                             reader.GetString(2).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)));
+                        if (!reader.IsDBNull(3)) newestMarkerTicks = Math.Max(newestMarkerTicks, reader.GetInt64(3));
                     }
                 }
 
-                if (markers.Count > 0)
+                var blame = markers.Count > 0 ? ReadCrashBlame(newestMarkerTicks) : default;
+                if (markers.Count > 0 && blame.Foreign)
                 {
+                    _logger.LogWarning("[FileSafety] game closed while applying files for {count} pair(s), but the crash log points at {culprit}; crash quarantine skipped ({reason})",
+                        markers.Select(m => m.Uid).Distinct(StringComparer.Ordinal).Count(), blame.Culprit, blame.Reason);
+                    await using var delete = connection.CreateCommand();
+                    delete.CommandText = "DELETE FROM PSyncApplyMarkers WHERE SessionId <> $s;";
+                    delete.Parameters.AddWithValue("$s", _sessionId);
+                    await delete.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    // 1.15.6.417 (415 audit L-1): do not block or suspect the files (a second crash in the same other plugin must not hide a pair), but tell the user which pairs were loading.
+                    foreach (var marker in markers)
+                    {
+                        var idx = pending.FindIndex(p => string.Equals(p.Uid, marker.Uid, StringComparison.Ordinal));
+                        if (idx < 0) pending.Add((marker.Uid, 0));
+                    }
+                    // stash the culprit on the notice path via a one-shot field
+                    _foreignCulprit = string.IsNullOrEmpty(blame.Culprit) ? "another plugin" : blame.Culprit;
+                }
+                else if (markers.Count > 0)
+                {
+                    if (!string.IsNullOrEmpty(blame.Reason)) _logger.LogInformation("[FileSafety] crash log check: {reason}", blame.Reason);
                     await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
                     foreach (var marker in markers)
                     {
@@ -301,9 +352,8 @@ public sealed class PSyncFileSafetyStore : IHostedService
                         var suspects = new List<string>();
                         foreach (var raw in marker.Hashes)
                         {
-                            // 1.15.6.215: "~HASH" = a shared body model. The first crash only marks it as a suspect; a second one blocks it.
-                            var isBody = raw.StartsWith(BodyModelMarkerPrefix, StringComparison.Ordinal);
-                            var hash = (isBody ? raw[BodyModelMarkerPrefix.Length..] : raw).ToUpperInvariant();
+                            // 1.15.6.415: every model (body or not, the old "~" marker is ignored) is a suspect after one crash; a second blocks it.
+                            var hash = CrashQuarantineRule.NormalizeMarkerHash(raw);
                             if (hash.Length == 0) continue;
                             string? existingReason = null;
                             await using (var select = connection.CreateCommand())
@@ -313,16 +363,14 @@ public sealed class PSyncFileSafetyStore : IHostedService
                                 select.Parameters.AddWithValue("$h", hash);
                                 existingReason = await select.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
                             }
-                            var wasSuspect = existingReason != null && existingReason.StartsWith(SuspectReasonPrefix, StringComparison.Ordinal);
-                            if (existingReason != null && !wasSuspect) continue; // already blocked
-                            var block = !isBody || wasSuspect;
+                            var action = CrashQuarantineRule.Decide(existingReason);
+                            if (action == CrashQuarantineRule.Action.AlreadyBlocked) continue;
+                            var block = action == CrashQuarantineRule.Action.Block;
                             await using var upsert = connection.CreateCommand();
                             upsert.Transaction = tx;
                             upsert.CommandText = "INSERT OR REPLACE INTO PSyncBadFiles (Hash, Reason, AddedTicks, SourcePairUid) VALUES ($h, $r, $t, $u);";
                             upsert.Parameters.AddWithValue("$h", hash);
-                            upsert.Parameters.AddWithValue("$r", block
-                                ? (wasSuspect ? CrashReason + " (body model, second crash)" : CrashReason)
-                                : SuspectReasonPrefix + ": body model was loading when the game closed once; blocked if it happens again");
+                            upsert.Parameters.AddWithValue("$r", CrashQuarantineRule.ReasonFor(action));
                             upsert.Parameters.AddWithValue("$t", DateTime.UtcNow.Ticks);
                             upsert.Parameters.AddWithValue("$u", marker.Uid);
                             await upsert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -330,11 +378,11 @@ public sealed class PSyncFileSafetyStore : IHostedService
                         }
                         if (suspects.Count > 0)
                         {
-                            _logger.LogWarning("[FileSafety] game closed while applying files for {uid}; {count} body model(s) marked as suspect (blocked on a second crash): {hashes}",
+                            _logger.LogWarning("[FileSafety] game closed while applying files for {uid}; {count} model file(s) marked as suspect (blocked on a second crash): {hashes}",
                                 marker.Uid, suspects.Count, string.Join(", ", suspects));
                         }
                         if (quarantined.Count == 0) continue;
-                        _logger.LogWarning("[FileSafety] game closed while applying files for {uid}; quarantined {count} model file(s): {hashes}",
+                        _logger.LogWarning("[FileSafety] game closed again while applying files for {uid}; blocked {count} model file(s) on their second crash: {hashes}",
                             marker.Uid, quarantined.Count, string.Join(", ", quarantined));
                         var idx = pending.FindIndex(p => string.Equals(p.Uid, marker.Uid, StringComparison.Ordinal));
                         if (idx < 0) pending.Add((marker.Uid, quarantined.Count));
@@ -363,7 +411,11 @@ public sealed class PSyncFileSafetyStore : IHostedService
                     expire.CommandText = "DELETE FROM PSyncBadFiles WHERE AddedTicks < $c;";
                     expire.Parameters.AddWithValue("$c", nowTicks - BadExpiry.Ticks);
                     var expired = await expire.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                    if (expired > 0) _logger.LogInformation("[FileSafety] {count} blocked file(s) older than 7 days expired; they are checked again on their next apply", expired);
+                    if (expired > 0)
+                    {
+                        _logger.LogInformation("[FileSafety] {count} blocked file(s) older than 7 days expired; they are checked again on their next apply", expired);
+                        OnUnblocked();
+                    }
                 }
 
                 // 2) load all known-bad hashes (suspects are not blocked), with the last game path each was applied as
@@ -401,6 +453,35 @@ public sealed class PSyncFileSafetyStore : IHostedService
         }
     }
 
+    /// <summary>
+    /// 1.15.6.415: reads the Dalamud crash log (dalamud_appcrash_*.log in the XIVLauncher folder) written after the newest apply
+    /// marker and asks CrashBlame whether another plugin's code crashed the game. Any problem reading it keeps the quarantine.
+    /// </summary>
+    private CrashBlameResult ReadCrashBlame(long newestMarkerTicks)
+    {
+        try
+        {
+            var launcherDir = _pi.ConfigDirectory.Parent?.Parent;
+            if (launcherDir == null || !launcherDir.Exists) return new CrashBlameResult(false, string.Empty, "crash log folder not found");
+            var logs = launcherDir.EnumerateFiles("dalamud_appcrash_*.log", SearchOption.TopDirectoryOnly)
+                .Select(f => (f.FullName, f.LastWriteTimeUtc)).ToList();
+            var markerUtc = newestMarkerTicks > 0 ? new DateTime(newestMarkerTicks, DateTimeKind.Utc) : DateTime.UtcNow.AddHours(-12);
+            var path = CrashBlame.PickCrashLog(logs, markerUtc, DateTime.UtcNow);
+            if (path == null) return new CrashBlameResult(false, string.Empty, "no crash log after the apply");
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            var buffer = new char[512 * 1024];
+            var read = reader.ReadBlock(buffer, 0, buffer.Length);
+            var result = CrashBlame.Classify(new string(buffer, 0, read));
+            return result with { Reason = result.Reason + " [" + Path.GetFileName(path) + "]" };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[FileSafety] could not read the crash log");
+            return new CrashBlameResult(false, string.Empty, "crash log unreadable");
+        }
+    }
+
     // Chat warning per quarantined pair: a clickable player link once the pair is visible, else the UID after a while.
     private async Task NotifyAsync(List<(string Uid, int Count)> pending, CancellationToken ct)
     {
@@ -418,7 +499,9 @@ public sealed class PSyncFileSafetyStore : IHostedService
                 {
                     var (uid, count) = pending[i];
                     var pair = _pairManager.GetPairByUID(uid);
-                    var tail = $" had files loading when the game last closed unexpectedly. {count} of their model file(s) are now blocked for 7 days. If this was a false alarm, unblock them in Settings > VierAI > Pairs & Files > Blocked files.";
+                    var tail = count > 0
+                        ? $" had files loading when the game closed unexpectedly for the second time. {count} of their model file(s) are now blocked for 7 days. If this was a false alarm, unblock them in Settings > VierAI > Pairs & Files > Blocked files."
+                        : $" had files loading when the game last closed, but the crash was in {_foreignCulprit ?? "another plugin"}, so their files were not blocked.";
                     if (pair != null && pair.Address != nint.Zero && !string.IsNullOrEmpty(pair.PlayerName))
                     {
                         _mediator.Publish(new PSyncChatNoticeMessage($"{pair.PlayerName} ({pair.UserData.AliasOrUID})" + tail, pair));
@@ -560,6 +643,7 @@ public sealed class PSyncFileSafetyStore : IHostedService
     public async Task<int> ClearBadAsync()
     {
         var count = s_bad.Count;
+        var skippedFor = s_skipped.Values.SelectMany(s => s.Pairs.Keys).Distinct(StringComparer.Ordinal).ToList(); // 415: reapplied below
         s_bad.Clear();
         s_skipped.Clear();
         MareSynchronos.PlayerData.Pairs.PairDataApplicationHandler.ForkClearVerifiedBad();
@@ -574,6 +658,12 @@ public sealed class PSyncFileSafetyStore : IHostedService
             _logger.LogWarning(ex, "[FileSafety] could not clear the bad file list");
         }
         _logger.LogInformation("[FileSafety] cleared {count} known-bad file hash(es)", count);
+        OnUnblocked(); // 1.15.6.415: auto-fix may try again
+        foreach (var uid in skippedFor)
+        {
+            var pair = _pairManager.GetPairByUID(uid);
+            if (pair != null && pair.IsVisible) pair.ReapplyCachedDataByUser();
+        }
         return count;
     }
 

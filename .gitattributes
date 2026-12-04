@@ -1,0 +1,8 @@
+# 1.15.6.415: kept out of the public squash and of git archive (see build/public-squash-exclude.txt)
+# 1.15.6.420 (419 audit M-1): the leak-check pair is internal again; it holds the private word list it checks for.
+/AUDIT.md export-ignore
+/TODO.md export-ignore
+/build/check-public-artifacts.py export-ignore
+/build/test-check-public-artifacts.py export-ignore
+/build/test-public-squash-build.sh export-ignore
+/build/public-squash-exclude.txt export-ignore

@@ -31,6 +31,8 @@ public sealed partial class PairDataApplicationHandler
     // 1.15.6.217: the broken result a full heal round (2 tries) could not fix. Later data versions with the same result start no
     // new round (no repeated redraw cycles); cleared when the result changes, the pair looks complete, or on a zone change.
     private string? _psyncHealStuckDetail;
+    // 1.15.6.415: last blocked-list generation this pair's auto-fix saw; a newer one (unblock, clear, expiry, migration) resets it.
+    private long _psyncHealSeenBlockGen = PlayerSync.FileCache.BlockedListGeneration.Current;
     // 1.15.6.217: slot bits (body, legs, face) the applied data has a model for; only those count as missing when empty.
     private int _psyncHealRequiredSlots;
 
@@ -113,6 +115,30 @@ public sealed partial class PairDataApplicationHandler
         PlayerSync.FileCache.PSyncFileSafetyStore.NoteSkipped(hash, gamePath, Pair.UserData.UID, Pair.PlayerName ?? Pair.UserData.AliasOrUID);
     }
 
+    /// <summary>
+    /// 1.15.6.415: one chat line when blocked files were skipped for this pair (at most once per pair every 30 minutes, again after an
+    /// unblock), pointing at the blocked-files list. Before 415 a skipped file was only in the log and the pair tooltip.
+    /// </summary>
+    private void PSyncNotifySkippedBlocked()
+    {
+        var count = _psyncSkippedBad.Count;
+        if (!PlayerSync.FileCache.BlockedNoticeLimiter.Shared.ShouldNotify(Pair.UserData.UID, count, DateTime.UtcNow)) return;
+        var who = string.IsNullOrEmpty(Pair.PlayerName) ? Pair.UserData.AliasOrUID : $"{Pair.PlayerName} ({Pair.UserData.AliasOrUID})";
+        Mediator.Publish(new PSyncChatNoticeMessage(PlayerSync.FileCache.BlockedNoticeLimiter.Text(who, count), string.IsNullOrEmpty(Pair.PlayerName) ? null : Pair));
+    }
+
+    /// <summary>1.15.6.415: after files were unblocked or cleared, forget the "not trying again for this data" state.</summary>
+    private void PSyncResetAutoHealIfUnblocked()
+    {
+        if (!PlayerSync.FileCache.BlockedListGeneration.TakeChanged(ref _psyncHealSeenBlockGen)) return;
+        if (_psyncHealTries == 0 && _psyncHealStuckDetail == null) return;
+        Logger.LogDebug("PSync auto-fix: blocked files changed; {pair} may be fixed again (was {tries} tries)", Pair.PairUIDName, _psyncHealTries);
+        _psyncHealTries = 0;
+        _psyncHealLastTryUtc = DateTime.MinValue;
+        _psyncHealStuckDetail = null;
+        _psyncHealRequestedHash = null;
+    }
+
     /// <summary>Called at the end of every finished apply.</summary>
     private void PSyncScheduleAutoHeal(Guid applicationId, CharacterData charaData)
     {
@@ -125,6 +151,7 @@ public sealed partial class PairDataApplicationHandler
         CancellationToken token;
         lock (_psyncHealLock)
         {
+            PSyncResetAutoHealIfUnblocked(); // 1.15.6.415
             if (!string.Equals(_psyncHealHash, hash, StringComparison.Ordinal))
             {
                 _psyncHealHash = hash;

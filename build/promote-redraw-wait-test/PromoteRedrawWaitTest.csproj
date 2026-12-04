@@ -14,5 +14,11 @@
     <Compile Include="..\..\PlayerSync\PlayerData\Data\ApplySafety.cs" Link="ApplySafety.cs" />
     <Compile Include="..\..\PlayerSync\Services\TextureCap\TextureCapTiers.cs" Link="TextureCapTiers.cs" />
     <Compile Include="..\..\PlayerSync\Services\TextureCap\TexMipTrimmer.cs" Link="TexMipTrimmer.cs" />
+    <Compile Include="..\..\PlayerSync\Services\Usage\TransferUsage.cs" Link="TransferUsage.cs" />
+    <Compile Include="..\..\PlayerSync\Utils\ApplyChangeSummary.cs" Link="ApplyChangeSummary.cs" />
+    <Compile Include="..\..\PlayerSync\PlayerData\Data\SoundOnlyRefresh.cs" Link="SoundOnlyRefresh.cs" />
+    <Compile Include="..\..\PlayerSync\FileCache\CrashQuarantineRules.cs" Link="CrashQuarantineRules.cs" />
+    <Compile Include="..\..\PlayerSync\Services\Crowd\PSyncBudgetOrder.cs" Link="PSyncBudgetOrder.cs" />
+    <Compile Include="..\..\PlayerSync\Services\Crowd\PSyncBudgetSettings.cs" Link="PSyncBudgetSettings.cs" />
   </ItemGroup>
 </Project>

@@ -225,7 +225,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
     private IReadOnlyList<(string GroupLabel, IReadOnlyList<UiNav.NavItem<SettingsNav>> Items)> NavItems => _navItems ??= new()
     {
-        // 1.15.6.302: every VierAI-fied setting in one place.
+        // 1.15.6.302: every VierAI-fied setting in one place (owner request).
         ("VierAI", new List<UiNav.NavItem<SettingsNav>>
         {
             new(SettingsNav.VierAI, "VierAI", DrawVierAISettings, FontAwesomeIcon.Star),

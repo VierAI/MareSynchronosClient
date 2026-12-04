@@ -116,6 +116,7 @@ public sealed partial class PairDataApplicationHandler
     // Mute/unmute fix: the data as last applied (after the sound/animation/VFX filter). The cache keeps the unfiltered data.
     private CharacterData? _forkAppliedData;
     private int _forkBypassDebounceOnce;
+    private volatile bool _psyncDisposed; // 1.15.6.415 (414 audit L-2)
 
     /// <summary>User clicked Reapply Last Data: the next apply always runs (no duplicate-apply debounce).</summary>
     public void ForkBypassDebounceOnce() { Interlocked.Exchange(ref _forkBypassDebounceOnce, 1); Interlocked.Exchange(ref _forkUserReapplyPending, 1); }
@@ -149,6 +150,26 @@ public sealed partial class PairDataApplicationHandler
     private string? _forkAppliedSig;
     private string _forkValidateSig = string.Empty;
     private int _forkSoundRestorePending;
+
+    // 1.15.6.414 (DJ sound-only fix): set when the meta mod was re-sent after a sound-only files change, and the new .scd
+    // files (game path -> hash) the watchdog waits for after the emote restart. Both are taken by OnForkDataApplied.
+    private int _psyncSoundOnlyMetaResent;
+    private Dictionary<string, string>? _psyncSoundOnlyExpected;
+
+    private void PSyncNoteSoundOnlyExpected(CharacterData? oldData, CharacterData newData, Dictionary<ObjectKind, HashSet<PlayerChanges>> toUpdate)
+    {
+        Dictionary<string, string>? expected = null;
+        if (toUpdate.TryGetValue(ObjectKind.Player, out var playerChanges) && playerChanges.Contains(PlayerChanges.SoundOnlyRefresh))
+        {
+            static IEnumerable<(IEnumerable<string> GamePaths, string? Hash)>? Entries(CharacterData? data)
+                => data != null && data.FileReplacements.TryGetValue(ObjectKind.Player, out var list) && list != null
+                    ? list.Select(r => ((IEnumerable<string>)(r.GamePaths ?? []), (string?)r.Hash))
+                    : null;
+            expected = SoundOnlyRefreshRule.ChangedScd(Entries(oldData), Entries(newData));
+        }
+        Interlocked.Exchange(ref _psyncSoundOnlyExpected, expected);
+        Interlocked.Exchange(ref _psyncSoundOnlyMetaResent, 0);
+    }
 
     private string ForkFilterSignature()
     {
@@ -263,12 +284,13 @@ public sealed partial class PairDataApplicationHandler
     /// can be restarted from the start. A Normal-mode DJ (or any other setup that is not a looping emote)
     /// still needs a redraw or the next track will not start after the current song ends.
     /// </summary>
-    private async Task MaybePromoteSoundOnlyRefreshAsync(HashSet<PlayerChanges> characterChanges, PlayerChanges[][] changeGroup, ObjectKind objectKind, CancellationToken cancellationToken)
+    private async Task MaybePromoteSoundOnlyRefreshAsync(Guid applicationId, HashSet<PlayerChanges> characterChanges, PlayerChanges[][] changeGroup, ObjectKind objectKind, string? manipulationData, CancellationToken cancellationToken)
     {
         if (objectKind != ObjectKind.Player) return;
         if (!CharacterChangeSet.NeedsSoundOnlyPromotionCheck(characterChanges)) return;
 
         cancellationToken.ThrowIfCancellationRequested();
+        var emoteReadFailed = false;
         var looping = false;
         try
         {
@@ -284,23 +306,44 @@ public sealed partial class PairDataApplicationHandler
         }
         catch (Exception ex)
         {
+            emoteReadFailed = true;
             Logger.LogDebug(ex, "Could not read emote state for a sound-only change; falling back to ForcedRedraw");
         }
 
-        if (looping)
+        // 1.15.6.414: the sound-only path also needs a manipulation string to re-send (that is what makes Penumbra load the
+        // new .scd for the restarted emote); without one it falls back to ForcedRedraw like a Normal-mode DJ.
+        var decision = SoundOnlyRefreshRule.Decide(looping, emoteReadFailed, string.IsNullOrEmpty(manipulationData));
+        if (!decision.Promote)
         {
             Logger.LogDebug("Sound-only change for {pair}: looping emote will be restarted from the start without a redraw", Pair.PairUIDName);
+            PSyncRedrawDiagPromote(applicationId, looping, promoted: false, reason: decision.Reason);
             return;
         }
 
-        Logger.LogDebug("Sound-only change for {pair}: no looping emote to restart, falling back to ForcedRedraw", Pair.PairUIDName);
+        Logger.LogDebug("Sound-only change for {pair}: {reason}, falling back to ForcedRedraw", Pair.PairUIDName, decision.Reason);
         CharacterChangeSet.PromoteSoundOnlyRefresh(characterChanges, changeGroup, loopingEmote: false);
+        PSyncRedrawDiagPromote(applicationId, looping, promoted: true, reason: decision.Reason);
     }
 
-    /// <summary>1.15.6.412: internal builds log one "PoseDiag" line for the pair's character (no-op in the public build).</summary>
-    private void PSyncPoseDiag(string stage, ulong contentId, string who)
-    {
+    /// <summary>
+    /// 1.15.6.412: internal builds log one "PoseDiag" line for the pair's character. 1.15.6.413 (412 audit INFO-2): a partial method,
+    /// so in a public build the compiler drops the method and every call with its argument text (nothing is left in the DLL).
+    /// </summary>
+    partial void PSyncPoseDiag(string stage, ulong contentId, string who);
+
+    /// <summary>
+    /// 1.15.6.413: internal diagnostics for the sound-only promotion step (public build drops the method and the call).
+    /// </summary>
+    partial void PSyncRedrawDiagPromote(Guid applicationId, bool looping, bool promoted, string reason);
+
+    /// <summary>
+    /// 1.15.6.414: internal diagnostics for the sound-only watchdog (ok, timeout or superseded; public build drops it).
+    /// </summary>
+    partial void PSyncRedrawDiagVerify(Guid applicationId, ulong contentId, string result, string gamePath, bool redraw, bool poseSkipped);
+
 #if PSYNC_INTERNAL
+    partial void PSyncPoseDiag(string stage, ulong contentId, string who)
+    {
         try
         {
             _ = _dalamudUtil.RunOnFrameworkThread(() =>
@@ -313,10 +356,41 @@ public sealed partial class PairDataApplicationHandler
         {
             Logger.LogDebug(ex, "PoseDiag {stage} failed", stage);
         }
-#endif
     }
 
-#if PSYNC_INTERNAL
+    partial void PSyncRedrawDiagPromote(Guid applicationId, bool looping, bool promoted, string reason)
+    {
+        try
+        {
+            Logger.LogInformation("RedrawDiag promote {app} looping={looping} decision={decision} reason={reason}",
+                applicationId, looping ? "yes" : "no",
+                promoted ? "ForcedRedraw" : "SoundOnlyRefresh",
+                reason);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "RedrawDiag promote failed");
+        }
+    }
+
+    partial void PSyncRedrawDiagVerify(Guid applicationId, ulong contentId, string result, string gamePath, bool redraw, bool poseSkipped)
+    {
+        try
+        {
+            var path = ApplyChangeSummary.TruncateGamePath(gamePath);
+            _ = _dalamudUtil.RunOnFrameworkThread(() =>
+            {
+                var obj = _dalamudUtil.TryGetPlayerAddressAndIndexOnFrameworkByContentId(contentId, out _, out var index) ? index.ToString(System.Globalization.CultureInfo.InvariantCulture) : "-";
+                Logger.LogInformation("RedrawDiag soundonly-verify {result} {app} kind=Player obj={obj} scd={path} poseSkipped={pose} redraw={redraw}",
+                    result, applicationId, obj, path, poseSkipped ? "yes" : "no", redraw ? "ForcedRedraw" : "none");
+            });
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "RedrawDiag soundonly-verify failed");
+        }
+    }
+
     private async Task PSyncPoseDiagAfterNoRestartAsync(ulong contentId, string who)
     {
         try
@@ -347,6 +421,9 @@ public sealed partial class PairDataApplicationHandler
             && soundOnlyChanges.Contains(PlayerChanges.SoundOnlyRefresh)
             && !soundOnlyChanges.Contains(PlayerChanges.ForcedRedraw);
         var userReapply = Interlocked.Exchange(ref _forkUserReapplyPending, 0) == 1;
+        // 1.15.6.414: taken for every apply so a flag never carries over to a later one.
+        var soundOnlyMetaResent = Interlocked.Exchange(ref _psyncSoundOnlyMetaResent, 0) == 1;
+        var soundOnlyExpected = Interlocked.Exchange(ref _psyncSoundOnlyExpected, null);
         if (SoundActivity.OnDataApplied(Pair, charaData)) Mediator.Publish(new PairSoundActiveChangedMessage(Pair));
 
         var redrawn = updatedData.TryGetValue(ObjectKind.Player, out var changes) && changes.Contains(PlayerChanges.ForcedRedraw);
@@ -363,6 +440,16 @@ public sealed partial class PairDataApplicationHandler
             return;
         }
         var fullRestart = restart == EmoteRestartKind.FullRestart;
+        // 1.15.6.414 (DJ sound-only fix): the watchdog is armed before the restart so an early load of the new .scd counts.
+        var soundsMuted = (Pair.UserPair != null && Pair.UserPair.OwnPermissions.IsDisableSounds())
+            || MareSynchronos.UI.Components.NoiseAutoMute.IsTracked(Pair.UserData.UID);
+        // 1.15.6.415 (414 audit L-1): only with a sound router handler for this pair, else no load can ever match.
+        var hasSoundHandler = MareSynchronos.PlayerData.Handlers.PairSoundRouter.HasHandler(contentId);
+        var verifyTicket = fullRestart && SoundOnlyRefreshRule.ShouldArmWatchdog(soundOnlyNoRedraw, soundOnlyMetaResent, soundOnlyExpected?.Count ?? 0, soundsMuted, hasSoundHandler)
+            ? SoundOnlyVerifier.Shared.Arm(contentId, soundOnlyExpected!)
+            : null;
+        if (verifyTicket == null && fullRestart && !hasSoundHandler && soundOnlyNoRedraw && (soundOnlyExpected?.Count ?? 0) > 0)
+            Logger.LogDebug("[{applicationId}] Sound-only watchdog not armed for {pair}: no sound handler", applicationId, Pair.PairUIDName);
         _ = Task.Run(async () =>
         {
             try
@@ -378,6 +465,7 @@ public sealed partial class PairDataApplicationHandler
                     ulong target = 0;
                     var savedPose = default(EmoteSoundRestart.PoseSnapshot);
                     var skipped = false;
+                    var playSkipped = false;
                     var emoteId = await _dalamudUtil.RunOnFrameworkThread(() =>
                     {
                         if (!_dalamudUtil.TryGetPlayerAddressAndIndexOnFrameworkByContentId(contentId, out var address, out _)) return (ushort)0;
@@ -388,8 +476,10 @@ public sealed partial class PairDataApplicationHandler
                     replayed = emoteId != 0 && await _dalamudUtil.RunOnFrameworkThread(() =>
                     {
                         if (!_dalamudUtil.TryGetPlayerAddressAndIndexOnFrameworkByContentId(contentId, out var address, out _)) return false;
-                        return _dalamudUtil.IsLiveObject(address) && EmoteSoundRestart.PlayEmoteFromStart(Logger, address, who, emoteId, target, savedPose);
+                        return _dalamudUtil.IsLiveObject(address) && EmoteSoundRestart.PlayEmoteFromStart(Logger, address, who, emoteId, target, savedPose, out playSkipped);
                     }).ConfigureAwait(false);
+                    // 1.15.6.413 (412 audit INFO-1): the second pose guard (after the gap) also counts as "restart skipped".
+                    poseSkipped |= playSkipped;
                 }
                 else
                 {
@@ -400,6 +490,11 @@ public sealed partial class PairDataApplicationHandler
                     }).ConfigureAwait(false);
                 }
                 PSyncPoseDiag($"after-decision kind={restart} replayed={replayed} poseSkipped={poseSkipped}", contentId, who);
+                if (verifyTicket != null)
+                {
+                    var skippedForPose = poseSkipped;
+                    _ = Task.Run(async () => await PSyncSoundOnlyVerifyAsync(applicationId, verifyTicket, skippedForPose).ConfigureAwait(false));
+                }
 #if PSYNC_INTERNAL
                 _ = Task.Run(async () =>
                 {
@@ -428,8 +523,38 @@ public sealed partial class PairDataApplicationHandler
             }
             catch (Exception ex)
             {
+                if (verifyTicket != null) SoundOnlyVerifier.Shared.Disarm(verifyTicket);
                 Logger.LogWarning(ex, "[{applicationId}] Emote sound restart failed", applicationId);
             }
         });
+    }
+
+    /// <summary>
+    /// 1.15.6.414 (DJ sound-only fix): after the emote restart, wait up to <see cref="SoundOnlyRefreshRule.VerifyTimeoutMs"/> for the
+    /// pair's changed .scd to resolve to its new file. If it does not, redraw once (same path as the auto-fix: one forced
+    /// reapply with a redraw). A newer apply supersedes the wait, and a restart skipped for a seated pose never redraws.
+    /// </summary>
+    private async Task PSyncSoundOnlyVerifyAsync(Guid applicationId, SoundOnlyVerifier.Ticket ticket, bool poseSkipped)
+    {
+        try
+        {
+            var result = await SoundOnlyVerifier.Shared.WaitAsync(ticket, SoundOnlyRefreshRule.VerifyTimeoutMs).ConfigureAwait(false);
+            // 1.15.6.415 (414 audit L-2): a handler disposed during the wait never reapplies.
+            if (_psyncDisposed) result = SoundOnlyVerifyResult.Superseded;
+            var redraw = SoundOnlyRefreshRule.ShouldRedraw(result, poseSkipped) && ticket.TakeRedraw();
+            var path = result == SoundOnlyVerifyResult.Ok ? ticket.MatchedGamePath : ticket.Expected.Keys.FirstOrDefault() ?? string.Empty;
+            PSyncRedrawDiagVerify(applicationId, ticket.ContentId, SoundOnlyRefreshRule.Word(result), path, redraw, poseSkipped);
+            if (!redraw) return;
+            Logger.LogDebug("[{applicationId}] Sound-only change for {pair}: the new sound did not load after the emote restart; redrawing once",
+                applicationId, Pair.PairUIDName);
+            if (_psyncDisposed) return; // 415 (L-2): checked again right before the reapply
+            Interlocked.Exchange(ref _forkBypassDebounceOnce, 1);
+            Interlocked.Exchange(ref _redrawOnNextApplication, 1);
+            Pair.ReapplyCachedData(forced: true);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "[{applicationId}] Sound-only watchdog failed", applicationId);
+        }
     }
 }

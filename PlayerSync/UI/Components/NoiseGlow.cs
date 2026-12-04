@@ -50,7 +50,7 @@ internal static class NoiseGlow
     }
 
     /// <summary>Soft rounded rect plus a faint 1 px colored outline of the text, drawn before the real text so it sits behind it.
-    /// 1.15.6.205: the outline is toned down (the green background is fine, the outline was too much): 4 neighbours instead
+    /// 1.15.6.205: the outline is toned down (owner: the green background is fine, the outline was too much): 4 neighbours instead
     /// of 8 and a lower alpha, for both the whitelist (green) and blacklist (red) colors. The background fill is unchanged.</summary>
     public static void Draw(Vector2 pos, string text, uint color)
     {

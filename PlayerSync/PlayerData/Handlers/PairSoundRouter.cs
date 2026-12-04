@@ -38,6 +38,10 @@ public static class PairSoundRouter
 
     public static void Dispatch(PenumbraSoundResourceLoadMessage msg)
     {
+        // 1.15.6.414: the sound-only watchdog sees every redirected .scd resolve for the player (no-op when nothing is armed).
+        if (!msg.Raw && MareSynchronos.PlayerData.Pairs.SoundOnlyVerifier.Shared.HasArmed)
+            MareSynchronos.PlayerData.Pairs.SoundOnlyVerifier.Shared.Observe(msg.ContentId, msg.GamePath, msg.FilePath,
+                MareSynchronos.Services.PSyncForeignSounds.IsMuteTarget(msg.FilePath));
         if (Handlers.TryGetValue(msg.ContentId, out var handler)) handler(msg);
     }
 }

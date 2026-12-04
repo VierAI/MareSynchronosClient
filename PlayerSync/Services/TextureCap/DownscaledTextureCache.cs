@@ -20,15 +20,17 @@ public sealed class DownscaledTextureCache
 
     public string Folder => Path.Combine(_config.Current.CacheFolder, FolderName);
 
-    public static string Key(string hash, int cap) => $"{hash.ToUpperInvariant()}_{cap}";
+    /// <summary>1.15.6.419: eye-capped copies use HASH_eyeN so they cannot collide with a tier copy at the same px.</summary>
+    public static string Key(string hash, int cap, bool eye = false)
+        => eye ? $"{hash.ToUpperInvariant()}_eye{cap}" : $"{hash.ToUpperInvariant()}_{cap}";
 
-    public string PathFor(string hash, int cap) => Path.Combine(Folder, Key(hash, cap) + ".tex");
+    public string PathFor(string hash, int cap, bool eye = false) => Path.Combine(Folder, Key(hash, cap, eye) + ".tex");
 
     /// <summary>Path and size of an existing shrunk copy, if there is one.</summary>
-    public bool TryGet(string hash, int cap, out string path, out long size)
+    public bool TryGet(string hash, int cap, out string path, out long size, bool eye = false)
     {
-        path = PathFor(hash, cap);
-        var key = Key(hash, cap);
+        path = PathFor(hash, cap, eye);
+        var key = Key(hash, cap, eye);
         if (!_sizes.TryGetValue(key, out size))
         {
             try
@@ -46,11 +48,11 @@ public sealed class DownscaledTextureCache
         return size > 0;
     }
 
-    public void Record(string hash, int cap, long size) => _sizes[Key(hash, cap)] = size;
+    public void Record(string hash, int cap, long size, bool eye = false) => _sizes[Key(hash, cap, eye)] = size;
 
-    public void MarkFailed(string hash, int cap, string reason) => _failed[Key(hash, cap)] = reason;
+    public void MarkFailed(string hash, int cap, string reason, bool eye = false) => _failed[Key(hash, cap, eye)] = reason;
 
-    public bool HasFailed(string hash, int cap) => _failed.ContainsKey(Key(hash, cap));
+    public bool HasFailed(string hash, int cap, bool eye = false) => _failed.ContainsKey(Key(hash, cap, eye));
 
     public int FailedCount => _failed.Count;
 

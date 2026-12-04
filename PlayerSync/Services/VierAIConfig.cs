@@ -34,7 +34,7 @@ public class VierAIConfig
     public List<string> NoisesWhitelist { get; set; } = NoiseFilter.DefaultWhitelist();
     public List<string> NoisesBlacklist { get; set; } = NoiseFilter.DefaultBlacklist();
     // 1.15.6.203: mute (per-pair sound mute) a player when a blacklisted sound loads for them.
-    // 1.15.6.218: on by default (blocking blacklisted sounds is the point of the blacklist; it can still be turned off).
+    // 1.15.6.218: on by default (owner: blocking blacklisted sounds is the point of the blacklist; it can still be turned off).
     public bool NoisesAutoMuteBlacklisted { get; set; } = true;
     // 1.15.6.218: the one-time switch of NoisesAutoMuteBlacklisted to on for existing configs was done. Turning it off later stays off.
     public bool NoisesAutoMuteDefaultOnApplied { get; set; } = false;
@@ -129,9 +129,17 @@ public class VierAIConfig
     public int[]? TextureCapTinyApplyTo { get; set; }
     public int[]? TextureCapSmallApplyTo { get; set; }
     public int[]? TextureCapMediumApplyTo { get; set; }
+    /// <summary>1.15.6.419: maximum longest-side px for other players' eye textures (the property name is historical; it is a max, not a floor). Existing values are kept.</summary>
     public int TextureCapEyeFloorPx { get; set; } = 2048;
     public int TextureCapWorkerThreads { get; set; } = 1;
     public List<string> TextureCapExemptUIDs { get; set; } = new();
+    /// <summary>
+    /// 1.15.6.416: shrink any received pair texture whose longest side is over 4096 px to 4096 (aspect ratio kept, same mip
+    /// path as the tiers). Runs even when the size cap is off and even when no cm tier matches; a smaller tier still wins.
+    /// Default on: 8K pair textures are almost always wasted VRAM, the local player's own files are never touched, and the
+    /// box can be turned off. A config from an older build has no field, so this default applies on first load of 416.
+    /// </summary>
+    public bool TextureCapClamp4K { get; set; } = true;
 
     // 1.15.5.1217: memory/VRAM budget (off by default = unchanged behaviour), blocklist, missing-file auto retry.
     public bool MemoryBudgetEnabled { get; set; } = false;
@@ -144,6 +152,9 @@ public class VierAIConfig
     public int MemoryBudgetHeadroomMinMiB { get; set; } = 512;
     public int MemoryBudgetMarginPercent { get; set; } = 10;
     public int MemoryBudgetMinHoldSeconds { get; set; } = 30;
+    /// <summary>1.15.6.418: order inside one priority tier. 0 = nearest first (default, the behaviour before 418), 1 = cheapest first
+    /// (lowest estimated VRAM first). A config from an older build has no field, so it stays 0.</summary>
+    public int MemoryBudgetSortMode { get; set; } = 0;
     /// <summary>Unused since the perf-warning row layout (kept so older files load cleanly).</summary>
     public bool ShowPairPerfInline { get; set; } = true;
     /// <summary>Visible section: show the metric(s) over your performance warning limits next to the pair (e.g. "277M").</summary>
@@ -597,6 +608,7 @@ public static class VierAIConfigStore
         Try(nameof(VierAIConfig.NoisesFadeSeconds), el => target.NoisesFadeSeconds = Math.Clamp(el.GetInt32(), 10, 300));
         Try(nameof(VierAIConfig.SkipRedrawOnSoundOnlyChanges), el => target.SkipRedrawOnSoundOnlyChanges = el.GetBoolean());
         Try(nameof(VierAIConfig.TextureCapEnabled), el => target.TextureCapEnabled = el.GetBoolean());
+        Try(nameof(VierAIConfig.TextureCapClamp4K), el => target.TextureCapClamp4K = el.GetBoolean()); // 1.15.6.416: missing = default on
         Try(nameof(VierAIConfig.TextureCapTinyMaxCm), el => target.TextureCapTinyMaxCm = el.GetSingle());
         Try(nameof(VierAIConfig.TextureCapTinyPx), el => target.TextureCapTinyPx = el.GetInt32());
         Try(nameof(VierAIConfig.TextureCapSmallMaxCm), el => target.TextureCapSmallMaxCm = el.GetSingle());
@@ -640,6 +652,7 @@ public static class VierAIConfigStore
         Try(nameof(VierAIConfig.MemoryBudgetHeadroomMinMiB), el => target.MemoryBudgetHeadroomMinMiB = Math.Clamp(el.GetInt32(), 0, 16384));
         Try(nameof(VierAIConfig.MemoryBudgetMarginPercent), el => target.MemoryBudgetMarginPercent = Math.Clamp(el.GetInt32(), 0, 50));
         Try(nameof(VierAIConfig.MemoryBudgetMinHoldSeconds), el => target.MemoryBudgetMinHoldSeconds = Math.Clamp(el.GetInt32(), 10, 600));
+        Try(nameof(VierAIConfig.MemoryBudgetSortMode), el => target.MemoryBudgetSortMode = PSyncBudgetOrder.ClampMode(el.GetInt32())); // 1.15.6.418: missing = nearest first
         Try(nameof(VierAIConfig.ShowPairPerfInline), el => target.ShowPairPerfInline = el.GetBoolean());
         Try(nameof(VierAIConfig.PerfWarningInVisiblePane), el => target.PerfWarningInVisiblePane = el.GetBoolean());
         Try(nameof(VierAIConfig.PerfWarningInChat), el => target.PerfWarningInChat = el.GetBoolean());

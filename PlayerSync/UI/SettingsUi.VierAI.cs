@@ -9,7 +9,7 @@ using System.Numerics;
 namespace MareSynchronos.UI;
 
 /// <summary>
-/// 1.15.6.302: one "VierAI" page in Settings with every setting the VierAI fork added.
+/// 1.15.6.302: one "VierAI" page in Settings with every setting the VierAI fork added (owner request).
 /// The controls were moved here unchanged from their old places; config keys (vierai-config.json and the
 /// upstream config files) are untouched, so saved settings carry over. Old places are noted on each tab.
 /// </summary>
@@ -27,6 +27,7 @@ public partial class SettingsUi
         new(VierAITabs.TextureCap, "Texture Cap", DrawVierAITextureCap),
         new(VierAITabs.Memory, "Memory", DrawVierAIMemory),
         new(VierAITabs.Diagnostics, "Diagnostics", DrawVierAIDiagnostics),
+        new(VierAITabs.About, "About", DrawVierAIAbout),
     ];
 
     private enum VierAITabs
@@ -38,6 +39,7 @@ public partial class SettingsUi
         TextureCap,
         Memory,
         Diagnostics,
+        About,
     }
 
     private readonly MareSynchronos.UI.Components.TransferUsageView _transferUsageView = new();
