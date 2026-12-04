@@ -117,15 +117,16 @@ public partial class SettingsUi
             MareSynchronos.Services.VierAIConfigStore.MarkDirty();
         }
         _uiShared.DrawHelpText("How long a noise entry takes to fade out after the sound stops, then it drops from the Noises window and folder." + Environment.NewLine +
-            "Hovered rows still never move or drop; muted rows go after the delay below once you stop hovering.");
+            "Hovered rows still never move or drop.");
 
-        var mutedHide = Math.Clamp(MareSynchronos.Services.VierAIConfigStore.Current.NoisesMutedHideSeconds, 5, 60);
-        ImGui.SetNextItemWidth(250 * Dalamud.Interface.Utility.ImGuiHelpers.GlobalScale);
-        if (ImGui.SliderInt("Muted noise hide delay (seconds)", ref mutedHide, 5, 60))
+        var skipSoundRedraw = MareSynchronos.Services.VierAIConfigStore.Current.SkipRedrawOnSoundOnlyChanges;
+        if (ImGui.Checkbox("Skip redraw when only sound files change", ref skipSoundRedraw))
         {
-            MareSynchronos.Services.VierAIConfigStore.Current.NoisesMutedHideSeconds = Math.Clamp(mutedHide, 5, 60);
+            MareSynchronos.Services.VierAIConfigStore.Current.SkipRedrawOnSoundOnlyChanges = skipSoundRedraw;
             MareSynchronos.Services.VierAIConfigStore.MarkDirty();
         }
-        _uiShared.DrawHelpText("How long a muted player stays in the Noises window after your mouse last hovered their row. Hovering the row resets the timer. 5 to 60 seconds, default 15.");
+        _uiShared.DrawHelpText("On: if a pair's synced files change only in sound files (.scd), and they are in a looping emote, the emote is restarted from the start so the new track plays, without redrawing them." + Environment.NewLine +
+            "If they are not in a looping emote, a full redraw is still used so the next track can start (otherwise the new song would not begin after the current one ends)." + Environment.NewLine +
+            "Appearance, animation, or VFX file changes still redraw as usual.");
     }
 }

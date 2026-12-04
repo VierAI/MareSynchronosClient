@@ -21,9 +21,8 @@ namespace MareSynchronos.UI;
 /// with the activity speaker, a mute/unmute button and a pause button. Shown while the Game UI setting is on.
 ///
 /// Row rules:
-/// - Rows appear when a visible, unpaused pair loads a sound and stay while the speaker is still fading.
-/// - Pause removes the row immediately.
-/// - Muted rows stay until <see cref="MutedRowLingerSeconds"/> pass without the mouse hovering the row; hovering resets the timer.
+/// - The window lists only active or recently heard sounds. The main-window Noises section lists every visible sound maker.
+/// - Rows appear when a visible pair loads a sound and stay while the speaker is still fading.
 /// - The speaker follows the same brightness/fade rules as the main window (see <see cref="SoundActivity"/>).
 ///
 /// Window behaviour (1.15.5.910):
@@ -35,9 +34,6 @@ namespace MareSynchronos.UI;
 /// </summary>
 internal class NoiseMakersUi : WindowMediatorSubscriberBase
 {
-    /// <summary>How long a muted row stays listed without being hovered.</summary>
-    public static double MutedRowLingerSeconds => Math.Clamp(MareSynchronos.Services.VierAIConfigStore.Current.NoisesMutedHideSeconds, 5, 60); // fork setting, default 15
-
     /// <summary>Seconds for the fade in/out of the window background/title and of the whole window appearing/disappearing.</summary>
     private const float FadeSeconds = 0.25f;
 
@@ -49,8 +45,6 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
     private readonly WindowSystem _windowSystem;
     private readonly PairHoverTargeter _hover;
 
-    // Rows kept after a mute/unmute click or for muted pairs: uid -> last hover/click time.
-    private readonly Dictionary<string, DateTimeOffset> _pins = new(StringComparer.Ordinal);
     // Rows hidden until a newer sound load: uid -> time of dismissal.
     private readonly Dictionary<string, DateTimeOffset> _dismissed = new(StringComparer.Ordinal);
 
@@ -59,7 +53,6 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
     private float _presence;      // 0..1: whole window appearing / disappearing
     private float _hoverFade;     // 0..1: background + title
     private bool _windowHovered;
-    private readonly MutedRowLinger _mutedLinger = new();
     private readonly NoiseRowOrder _rowOrder = new();
     private Vector4 _baseText = new(1, 1, 1, 1);
     private int _pushedColors;
@@ -160,7 +153,6 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
                 pair.UserData.AliasOrUID, (now - lastBanned).TotalSeconds);
             NoiseAutoMute.Forget(uid, manual: false);
             NoiseRowButtons.ToggleMute(pair, _apiController, auto: true);
-            _pins[uid] = now; // keep the row listed so you see who came back
         }
     }
 
@@ -274,7 +266,6 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
         _autoUnmutedAt[uid] = now;
         _logger.LogInformation("Noises: auto-unmuting {pair} for whitelisted sound {path}", pair.UserData.AliasOrUID, msg.GamePath);
         NoiseRowButtons.ToggleMute(pair, _apiController, auto: true); // muted -> unmuted (server permission, same as clicking the speaker)
-        _pins[uid] = now; // keep the row listed so you see who came back
     }
 
     public override void OnClose()
@@ -344,7 +335,6 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
         _pushedAlpha = false;
     }
 
-    private readonly HashSet<string> _scratchUids = new(StringComparer.Ordinal);
     private readonly List<string> _scratchRemove = new();
     private readonly List<Pair> _drawRows = new();
 
@@ -357,52 +347,19 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
         foreach (var pair in visiblePairs)
         {
             var uid = pair.UserData.UID;
-            if (pair.UserPair == null || pair.IsPaused) continue;
-            var last = pair.SoundStateSince;
-            if (last == null) continue;
+            // The Noises window only lists sounds that are playing now or played recently (and hides game-channel-muted rows).
+            if (pair.UserPair == null) continue;
+            if (!SoundActivity.IsListed(pair, now)) continue;
             // 1.15.6.202: its sounds only play on game sound channels you muted (or set to 0): hidden until you unmute one.
             if (SoundChannelLog.HiddenByGameMute(uid, now)) continue;
-
+            var last = pair.SoundStateSince;
             var hasDismissal = _dismissed.TryGetValue(uid, out var dismissedAt);
-            var muted = pair.UserPair.OwnPermissions.IsDisableSounds();
-            // 1.15.6.206: muted only by the blacklist auto-mute: not listed (a mute you set by hand is never tracked there).
-            if (muted && NoiseAutoMute.IsTracked(uid)) { _pins.Remove(uid); continue; }
-            // Muted players stay listed (as muted) while visible; unmuting brings them back as active when the sound reloads.
-            var loadBased = muted ? SoundActivity.IsListedOrMuted(pair, now) : SoundActivity.IsListed(pair, now) && (!hasDismissal || last.Value > dismissedAt);
-            // Fork (VierAI 2026-10-24): muted rows drop off NoisesMutedHideSeconds (default 15 s) after the row was last hovered (MutedRowLinger.cs).
-            if (muted)
-            {
-                _pins.Remove(uid);
-                if (loadBased && _mutedLinger.Keep(uid, true, now)) rows.Add(pair);
-                continue;
-            }
-            _mutedLinger.Keep(uid, false, now);
-
-            var pinned = _pins.ContainsKey(uid);
-            if (!loadBased && !pinned) continue;
-
-            if (pinned && (now - _pins[uid]).TotalSeconds > MutedRowLingerSeconds)
-            {
-                _pins.Remove(uid);
-                // Unmuted rows just go back to the normal "recently made noise" rule.
-                if (!loadBased) continue;
-            }
-
+            if (hasDismissal && last != null && last.Value <= dismissedAt && pair.SoundState != SoundState.Active) continue;
             rows.Add(pair);
         }
 
-        // Pins only make sense while the player is visible: drop them on unload (a muted player that comes back gets a fresh
-        // linger timer). Dismissals stay keyed by UID across unload/reload so a dismissed muted row doesn't pop back until a
+        // Dismissals stay keyed by UID across unload/reload so a dismissed muted row doesn't pop back until a
         // newer sound loads; they are forgotten once older than the fade (by then the row would be gone anyway).
-        if (_pins.Count > 0)
-        {
-            _scratchUids.Clear();
-            foreach (var p in visiblePairs) _scratchUids.Add(p.UserData.UID);
-            _scratchRemove.Clear();
-            foreach (var uid in _pins.Keys) if (!_scratchUids.Contains(uid)) _scratchRemove.Add(uid);
-            foreach (var uid in _scratchRemove) _pins.Remove(uid);
-        }
-        _mutedLinger.Prune(visiblePairs);
         if (_dismissed.Count > 0)
         {
             _scratchRemove.Clear();
@@ -496,21 +453,12 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
             ? NoiseRowButtons.Draw(pair, endX, _uiSharedService, _apiController, Mediator)
             : NoiseRowButtons.Placeholder(endX, _uiSharedService);
         var buttonHovered = buttons.Hovered || speaker.Hovered;
-        if (speaker.MuteClicked) _pins[uid] = now;
         if (buttons.PauseClicked)
         {
-            _pins.Remove(uid);
             _dismissed[uid] = now; // the row disappears right away; the server round trip for the pause comes later
         }
 
         var rowHovered = ImGui.IsMouseHoveringRect(rowMin, rowMax) && ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
-
-        // Hovering anywhere on the row resets the muted-row timer.
-        if (_pins.ContainsKey(uid) && rowHovered)
-        {
-            _pins[uid] = now;
-        }
-        if (rowHovered) _mutedLinger.Touch(uid, now);
 
         // Temporary focus on hover, right-click (not on a button) to target.
         _hover.Row(pair, rowHovered, buttonHovered);
@@ -518,11 +466,13 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
     private string BuildSoundsTooltip(Pair pair, DateTimeOffset now)
     {
         var sounds = _tracker.GetRecentSounds(pair);
+        var reason = SoundActivity.MuteReason(pair, now);
+        var prefix = reason == null ? "" : "Muted: " + reason + "\n\n";
         // 1.15.6.206: says what is true instead of "recorded yet" (files expire after NoisesRecentExpireMinutes).
         if (sounds.Count == 0)
-            return $"No sound files in the last {SoundActivityTracker.RecentExpireMinutes} min.";
+            return prefix + $"No sound files in the last {SoundActivityTracker.RecentExpireMinutes} min.";
 
-        var sb = new StringBuilder("Recent sound files:");
+        var sb = new StringBuilder(prefix + "Recent sound files:");
         var anyBlacklistedHighlightOnly = false; // 1.15.6.217
         foreach (var (gamePath, at, playing) in sounds)
         {

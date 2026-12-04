@@ -120,7 +120,12 @@ public sealed class PairHandler : DisposableMediatorSubscriberBase
             Mediator.Publish(new PairMutedSoundPlayedMessage(Pair, resourceLoad.GamePath));
         }
         // 1.15.6.206: a request redirected to the mute target (blacklist silencing or a mute) plays nothing: not a noise.
-        if (PSyncForeignSounds.IsMuteTarget(resourceLoad.FilePath)) return;
+        // Record it so the main-window Noises list can still show them with the mute reason.
+        if (PSyncForeignSounds.IsMuteTarget(resourceLoad.FilePath))
+        {
+            SoundActivity.OnMutedPlaySeen(Pair, DateTimeOffset.UtcNow);
+            return;
+        }
         // Next build: only the pair's own synced sound files count (see SoundActivity.IsOwnSound).
         // 1.15.5.1704: other .scd loads on this object count too when PSyncForeignSounds says so (referenced by the pair's
         // applied .tmb/.pap/.avfx, or a redirected .scd under vfx/); they also feed the pair's mute redirects.

@@ -1,0 +1,24 @@
+<Project>
+  <!-- Fail a public CI build if first-party output still contains internal host or path strings. Internal builds (PSyncInternal=true) skip this. -->
+  <Target Name="PSyncCheckPublicArtifacts" AfterTargets="Build"
+          Condition="'$(PSyncInternal)' != 'true' AND ('$(ContinuousIntegrationBuild)' == 'true' OR '$(CI)' == 'true') AND ('$(MSBuildProjectName)' == 'PlayerSync' OR '$(MSBuildProjectName)' == 'PlayerSync.Validation')">
+    <PropertyGroup>
+      <_PSyncCheckScript>$(MSBuildThisFileDirectory)build/check-public-artifacts.py</_PSyncCheckScript>
+    </PropertyGroup>
+    <!-- The leak-check script is kept out of the public source tree; the public release is checked before upload. -->
+    <Exec Command="python3 &quot;$(_PSyncCheckScript)&quot; &quot;$(TargetPath)&quot; &quot;$(OutputPath)&quot;" Condition="Exists('$(_PSyncCheckScript)')" />
+  </Target>
+  <!-- 1.15.6.409 (408 I2): run the apply/redraw decision tests (and the leak-check tests in CI) with every PlayerSync build.
+       Set PSyncSkipUnitTests=true to skip them. -->
+  <Target Name="PSyncUnitTests" AfterTargets="Build"
+          Condition="'$(MSBuildProjectName)' == 'PlayerSync' AND '$(PSyncSkipUnitTests)' != 'true'">
+    <PropertyGroup>
+      <_PSyncRedrawTest>$(MSBuildThisFileDirectory)build/promote-redraw-wait-test/PromoteRedrawWaitTest.csproj</_PSyncRedrawTest>
+      <_PSyncLeakTest>$(MSBuildThisFileDirectory)build/test-check-public-artifacts.py</_PSyncLeakTest>
+    </PropertyGroup>
+    <Error Text="Apply/redraw test project missing: $(_PSyncRedrawTest)" Condition="!Exists('$(_PSyncRedrawTest)')" />
+    <Exec Command="dotnet run --project &quot;$(_PSyncRedrawTest)&quot; -c Release" />
+    <Exec Command="python3 &quot;$(_PSyncLeakTest)&quot;"
+          Condition="Exists('$(_PSyncLeakTest)') AND ('$(ContinuousIntegrationBuild)' == 'true' OR '$(CI)' == 'true')" />
+  </Target>
+</Project>

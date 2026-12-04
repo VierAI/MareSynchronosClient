@@ -89,6 +89,7 @@ public partial class DalamudUtilService : IHostedService, IMediatorSubscriber
         _targetManager = targetManager;
         _condition = condition;
         _gameData = gameData;
+        EmoteSoundRestart.Initialize(gameData); // 1.15.6.412: seated / lying emotes are read from the Emote sheet
         _gameConfig = gameConfig;
         _blockedCharacterHandler = blockedCharacterHandler;
         Mediator = mediator;

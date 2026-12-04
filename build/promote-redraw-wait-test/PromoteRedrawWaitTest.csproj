@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>PromoteRedrawWaitTest</RootNamespace>
+    <AssemblyName>PromoteRedrawWaitTest</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\PlayerSync\PlayerData\Data\PlayerChanges.cs" Link="PlayerChanges.cs" />
+    <Compile Include="..\..\PlayerSync\PlayerData\Data\CharacterChangeSet.cs" Link="CharacterChangeSet.cs" />
+    <Compile Include="..\..\PlayerSync\PlayerData\Data\ApplySafety.cs" Link="ApplySafety.cs" />
+    <Compile Include="..\..\PlayerSync\Services\TextureCap\TextureCapTiers.cs" Link="TextureCapTiers.cs" />
+    <Compile Include="..\..\PlayerSync\Services\TextureCap\TexMipTrimmer.cs" Link="TexMipTrimmer.cs" />
+  </ItemGroup>
+</Project>

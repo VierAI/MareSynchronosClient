@@ -2,6 +2,7 @@
 using MareSynchronos.API.Data;
 using MareSynchronos.API.Data.Enum;
 using MareSynchronos.PlayerData.Pairs;
+using MareSynchronos.Services;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
 
@@ -155,10 +156,32 @@ public static class VariousExtensions
 
                         if (differentFace || differentHair || differentTail || differentTransients)
                         {
-                            logger.LogDebug("[BASE-{appbase}] Different Subparts: Face: {face}, Hair: {hair}, Tail: {tail}, Transients: {transients} => {change}",
-                                    applicationBase, differentFace, differentHair, differentTail, differentTransients, PlayerChanges.ForcedRedraw);
+                            // 1.15.6.406: a .scd-only FileReplacements change is a transient and used to force a
+                            // full Penumbra RedrawType.Redraw, which unloads the character for a second or two.
+                            // Mods are already applied to the temp collection in an earlier stage, and the next
+                            // play resolves through Penumbra's resource hooks. Skip the redraw when only .scd
+                            // transients differ (setting, on by default in internal builds). Face/hair/tail or
+                            // any non-sound transient (VFX, animation, etc.) still redraws.
+                            var skipSoundOnly = !differentFace && !differentHair && !differentTail
+                                && differentTransients
+                                && VierAIConfigStore.Current.SkipRedrawOnSoundOnlyChanges
+                                && IsSoundOnlyReplacementDiff(existingTransients, newTransients, comparer);
 
-                            changes.Add(PlayerChanges.ForcedRedraw);
+                            if (skipSoundOnly)
+                            {
+                                logger.LogDebug("[BASE-{appbase}] Sound-only transient change; skipping ForcedRedraw for {object}/{kind}",
+                                        applicationBase, cachedPlayer, objectKind);
+                                // The apply will restart a looping emote from the start, or promote this to ForcedRedraw
+                                // if there is no looping emote (a Normal-mode DJ's next track will not start otherwise).
+                                changes.Add(PlayerChanges.SoundOnlyRefresh);
+                            }
+                            else
+                            {
+                                logger.LogDebug("[BASE-{appbase}] Different Subparts: Face: {face}, Hair: {hair}, Tail: {tail}, Transients: {transients} => {change}",
+                                        applicationBase, differentFace, differentHair, differentTail, differentTransients, PlayerChanges.ForcedRedraw);
+
+                                changes.Add(PlayerChanges.ForcedRedraw);
+                            }
                         }
                     }
 
@@ -333,6 +356,31 @@ public static class VariousExtensions
 
             return (face, hair, tail, transients);
         }
+
+        static bool IsSoundOnlyReplacementDiff(List<FileReplacementData> existing, List<FileReplacementData> updated, PlayerData.Data.FileReplacementDataComparer comparer)
+        {
+            var changed = existing.Where(old => !updated.Contains(old, comparer))
+                .Concat(updated.Where(neu => !existing.Contains(neu, comparer)))
+                .ToList();
+            return changed.Count > 0 && changed.All(IsSoundOnlyReplacement);
+        }
+
+        static bool IsSoundOnlyReplacement(FileReplacementData replacement)
+        {
+            if (replacement.GamePaths == null || replacement.GamePaths.Length == 0)
+            {
+                return false;
+            }
+
+            if (!replacement.GamePaths.All(IsSoundGamePath))
+            {
+                return false;
+            }
+
+            return string.IsNullOrEmpty(replacement.FileSwapPath) || IsSoundGamePath(replacement.FileSwapPath);
+        }
+
+        static bool IsSoundGamePath(string path) => path.EndsWith(".scd", StringComparison.OrdinalIgnoreCase);
     }
 
     public static T DeepClone<T>(this T obj)

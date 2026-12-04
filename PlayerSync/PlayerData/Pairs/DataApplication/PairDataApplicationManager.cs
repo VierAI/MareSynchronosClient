@@ -325,8 +325,21 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
             catch (PairDataApplicationException ex)
             {
                 hadErrors = true;
-                Mediator.Publish(new EventMessage(new DataApplicationEvent(applicationBase, DataApplicationStatus.Failed, pair.PlayerName,
-                        pair.UserData, nameof(ApplyPairDataAsync), EventSeverity.Error, $"Cached data application failed for {pair.PairUIDName}, {ex.Reason}")));
+                // 1.15.6.411 (410 INFO): a held apply (files still downloading) retries every second; publish its Failed event once per minute.
+                if (ShouldPublishApplyFailure(pair, ex.Reason))
+                {
+                    Mediator.Publish(new EventMessage(new DataApplicationEvent(applicationBase, DataApplicationStatus.Failed, pair.PlayerName,
+                            pair.UserData, nameof(ApplyPairDataAsync), EventSeverity.Error, $"Cached data application failed for {pair.PairUIDName}, {ex.Reason}")));
+                }
+
+                if (ex.Reason == PairDataExceptionReason.FilesIncomplete)
+                {
+                    // 1.15.6.410 (409 L2): files for this player are still on their way. Retrying at once only fails again;
+                    // leave the loop and queue a pending reapply (done after the loop) instead of dropping it.
+                    Logger.LogDebug("[BASE-{appBase}] Cached data application for {pair} held: {msg}", applicationBase, pair.PairUIDName, ex.Message);
+                    waitForDrawReady = true;
+                    break;
+                }
 
                 if (ex.Reason != PairDataExceptionReason.InvalidCharacterState)
                 {
@@ -378,7 +391,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
     {
         if (pair == null || !pair.IsVisible || !pair.HasCachedData) return;
         MareSynchronos.Services.PSyncCrowd.PendingReapply[pair.UserData.UID] = 0;
-        Logger.LogDebug("Cached data application for {pair} not drawn and ready after an invalid-state retry; queued a pending reapply", pair.PairUIDName);
+        Logger.LogDebug("Cached data application for {pair} not drawn and ready, or its files were still incomplete; queued a pending reapply", pair.PairUIDName);
     }
 
     /// <summary>1225: true once the pair is visible and its model is drawn and ready; false on timeout, invisibility or shutdown.</summary>
@@ -684,8 +697,11 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
 
             if (!_dataApplicationPipelineTopLevelCts!.Token.IsCancellationRequested && _isConnected && !_isZoning)
             {
-                Mediator.Publish(new EventMessage(new DataApplicationEvent(applicationBase, DataApplicationStatus.Failed, pair.PlayerName,
-                    pair.UserData, nameof(ApplyPairDataAsync), EventSeverity.Error, $"Requeueing failed data application for {pair.PairUIDName}, {ex.Reason}")));
+                if (ShouldPublishApplyFailure(pair, ex.Reason))
+                {
+                    Mediator.Publish(new EventMessage(new DataApplicationEvent(applicationBase, DataApplicationStatus.Failed, pair.PlayerName,
+                        pair.UserData, nameof(ApplyPairDataAsync), EventSeverity.Error, $"Requeueing failed data application for {pair.PairUIDName}, {ex.Reason}")));
+                }
 
                 Logger.LogDebug("[BASE-{appBase}] Requeueing failed data application for {pair} due to {reason}", applicationBase, pair.PairUIDName, ex.Reason);
                 RecordFailure(applicationBase, pair, ex.Reason + ": " + ex.Message);
@@ -791,12 +807,14 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
     {
         var now = DateTimeOffset.UtcNow;
         var reasonChanged = _failureBackoff.TryGetValue(pair, out var prev) && !string.Equals(prev.Reason, reason, StringComparison.Ordinal);
+        // 1.15.6.409 (PFAF-10): a draw object that is gone or mid-rebuild starts further out (3 s) instead of 1 s.
+        var start = ApplyRetryDelay.FirstDelay(reason);
         var state = _failureBackoff.AddOrUpdate(pair,
-            _ => (1, now + BackoffStart, reason),
+            _ => (1, now + start, reason),
             (_, old) =>
             {
                 var failures = old.Failures + 1;
-                var delay = TimeSpan.FromTicks(Math.Min(BackoffCap.Ticks, BackoffStart.Ticks << Math.Min(failures - 1, 16)));
+                var delay = TimeSpan.FromTicks(Math.Min(BackoffCap.Ticks, start.Ticks << Math.Min(failures - 1, 16)));
                 return (failures, now + delay, reason);
             });
         var delayNow = state.NextTry - now;
@@ -816,7 +834,17 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
         }
     }
 
-    private void ResetBackoff(Pair pair) => _failureBackoff.TryRemove(pair, out _);
+    private void ResetBackoff(Pair pair)
+    {
+        _failureBackoff.TryRemove(pair, out _);
+        _heldEventThrottle.Forget(pair);
+    }
+
+    private readonly HeldEventThrottle _heldEventThrottle = new(TimeSpan.FromSeconds(60));
+
+    /// <summary>Every failure publishes its event, except FilesIncomplete (a held apply), which publishes at most once a minute per pair.</summary>
+    private bool ShouldPublishApplyFailure(Pair pair, PairDataExceptionReason reason)
+        => reason != PairDataExceptionReason.FilesIncomplete || _heldEventThrottle.ShouldPublish(pair, DateTime.UtcNow);
 
     private bool IsBackingOff(Pair pair)
     {

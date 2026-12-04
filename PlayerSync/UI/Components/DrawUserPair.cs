@@ -282,6 +282,8 @@ public class DrawUserPair
             }
             UiSharedService.AttachToolTip("Hold CTRL and click to resume pairing with " + entryUID);
         }
+
+        DrawAddToBlocklist(_menuWidth);
         if (_pair.IndividualPairStatus == IndividualPairStatus.Bidirectional)
         {
             _addressBookCache ??= _ipcManager.Lifestream.GetAddressBookEntries();
@@ -461,6 +463,11 @@ public class DrawUserPair
                 userPairText += Environment.NewLine + "Approx. Triangle Count (excl. Vanilla): "
                     + (_pair.LastAppliedDataTris > 1000 ? (_pair.LastAppliedDataTris / 1000d).ToString("0.0'k'") : _pair.LastAppliedDataTris);
             }
+            userPairText += Environment.NewLine + "Height (base): " + FormatHeightCm(_pair.LastAppliedBaseHeightCm);
+            userPairText += Environment.NewLine + "Heels offset: " + FormatHeightCm(_pair.LastAppliedHeelsOffsetCm);
+            var combined = _pair.LastAppliedBaseHeightCm is float baseH && _pair.LastAppliedHeelsOffsetCm is float heelsH
+                ? baseH + heelsH : (float?)null;
+            userPairText += Environment.NewLine + "Height + heels: " + FormatHeightCm(combined);
         }
 
         var psyncWait = MareSynchronos.Services.PSyncCrowd.DescribeWait(_pair);
@@ -586,18 +593,14 @@ public class DrawUserPair
         {
             if (_uiSharedService.IconButton(pauseIcon))
             {
-                var perm = _pair.UserPair!.OwnPermissions;
-
-                if (UiSharedService.CtrlPressed() && !perm.IsPaused())
+                if (_pair.UserPair!.OwnPermissions.IsPaused())
                 {
-                    perm.SetSticky(true);
+                    _mediator.Publish(new UnPauseMessage(_pair.UserData, false));
                 }
-
-                if (!_pair.IsPaused)
-                    _serverConfigurationManager.SetPauseReasonForUid(_pair.UserData.UID, PauseReason.Manual);
-
-                perm.SetPaused(!perm.IsPaused());
-                _ = _apiController.UserSetPairPermissions(new(_pair.UserData, perm));
+                else
+                {
+                    _mediator.Publish(new PauseMessage(_pair.UserData, PauseReason.Manual, PauseDuration.Indefinitely, SetSticky: UiSharedService.CtrlPressed()));
+                }
             }
             UiSharedService.AttachToolTip(!_pair.UserPair!.OwnPermissions.IsPaused()
                 ? ("Pause pairing with " + _pair.UserData.AliasOrUID
@@ -627,6 +630,8 @@ public class DrawUserPair
                 using (ImRaii.PushId($"pausePopup-{_pair.UserData.UID}"))
                 {
                     DrawPairPauseContent(_pauseMenuWidth, true);
+                    ImGui.Separator();
+                    DrawAddToBlocklist(_pauseMenuWidth);
                     if (_pauseMenuWidth <= 0)
                     {
                         _pauseMenuWidth = ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X;
@@ -922,6 +927,9 @@ public class DrawUserPair
 
     private void DrawPairPauseContent(float width, bool close = false)
     {
+        const string keepPausedLabel = "Keep paused (set sticky)";
+        width = Math.Max(width, _uiSharedService.GetIconTextButtonSize(FontAwesomeIcon.Pause, keepPausedLabel));
+
         ImGui.TextUnformatted($"Pair {_pair.UserData.AliasOrUID}");
         ImGui.Separator();
         if (_uiSharedService.IconTextButton(FontAwesomeIcon.Pause, "Pause", width, true))
@@ -944,16 +952,26 @@ public class DrawUserPair
             _mediator.Publish(new PauseMessage(_pair.UserData, PauseReason.Manual, PauseDuration.EightHours));
             if (close) ImGui.CloseCurrentPopup();
         }
-        ImGui.Separator();
         using (ImRaii.Disabled(!UiSharedService.CtrlPressed()))
         {
-            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Times, "Block Pairing", width, true))
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Pause, keepPausedLabel, width, true))
             {
-                _mediator.Publish(new UserPairStickyPauseAndRemoveMessage(_pair.UserData));
+                _mediator.Publish(new PauseMessage(_pair.UserData, PauseReason.Permanent, PauseDuration.Indefinitely));
                 if (close) ImGui.CloseCurrentPopup();
             }
         }
-        UiSharedService.AttachToolTip("Hold CTRL and click to block pairing with " + _pair.UserData.AliasOrUID 
-            + Environment.NewLine + "This will leave this pair paused even if unpausing syncshells including this pair.");
+        UiSharedService.AttachToolTip("Hold CTRL and click to keep this user paused even when a shared syncshell is unpaused.");
     }
+
+    private void DrawAddToBlocklist(float width)
+    {
+        if (_uiSharedService.IconTextButton(FontAwesomeIcon.Ban, "Add to Blocklist", width, true))
+        {
+            _mediator.Publish(new OpenBlockUserPopupMessage(_pair.UserData));
+            ImGui.CloseCurrentPopup();
+        }
+    }
+    private static string FormatHeightCm(float? cm)
+        => cm is float v ? v.ToString("0.00") + " cm" : "n/a";
+
 }

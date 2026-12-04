@@ -258,6 +258,9 @@ public class PlayerPerformanceService
     // Height check
     public bool CheckForRspHeight(Pair pair, CharacterData charaData)
     {
+        // Cache for the eye-icon tooltip on every apply (cheap once parsing cannot throw).
+        UpdateHeightCache(pair, charaData);
+
         // don't check stuff if it's not needed
         if (!(_playerPerformanceConfigService.Current.AutoPausePlayersExceedingHeightThresholds || _playerPerformanceConfigService.Current.WarnOnAutoHeightExceedingThreshold))
             return true;
@@ -280,36 +283,35 @@ public class PlayerPerformanceService
         var shouldWarnOnPaused = _playerPerformanceConfigService.Current.WarnOnPausedAutoHeightExceedingThreshold;
         var pauseRspExceeded = false;
 
-        // grab player data from glamourer string
-        // some pairs send no glamourer data for the Player object kind; nothing to measure, so let the data apply
-        if (!charaData.GlamourerData.TryGetValue(API.Data.Enum.ObjectKind.Player, out var glamourerPlayerData) || string.IsNullOrEmpty(glamourerPlayerData))
+        // Reuse the same guarded decode as the tooltip cache so a parse failure never aborts apply.
+        if (!TryGetBaseHeightCm(charaData, out var actualHeight, out var maxVanillaHeight))
         {
-            _logger.LogDebug("No glamourer Player data for {name}, skipping RSP height check", pair.PlayerName);
-            return true;
-        }
-        _logger.LogTrace("Glamourer Dictionary: {data}", glamourerPlayerData);
-        var (race, gender, height) = GlamourerDecoder.GetRaceAndGender(glamourerPlayerData);
-        _logger.LogTrace("Glamourer data: {race} {gender}", race, gender);
-
-        // grab rsp data from penumbra manip string
-        ManipRsp.GetRspHeightValues(_logger, charaData.ManipulationData, race, gender, out bool hasMin, out float minRsp, out bool hasMax, out float maxRsp);
-        _logger.LogTrace("Get RSP Data: {race} {gender} {hasin} {minrsp} {hasmax} {maxrsp}", race, gender, hasMin, minRsp, hasMax, maxRsp);
-        ManipRsp.GetDefaultRspValues(race, gender, out var defaultRspMin, out var defaultRspMax);
-
-        // check for rsp vals and calc player height in cm
-        var minVal = hasMin ? minRsp : defaultRspMin;
-        var maxVal = hasMax ? maxRsp : defaultRspMax;
-        var actualRsp = ManipRsp.GetRspFromSlider(minVal, maxVal, height);
-        // 1706: HeightConversion throws KeyNotFoundException for race/gender pairs it has no factor for; skip the check instead.
-        float maxVanillaHeight, actualHeight;
-        try
-        {
-            maxVanillaHeight = HeightConversion.GetCharacterHeightCm(race, gender, defaultRspMax);
-            actualHeight = HeightConversion.GetCharacterHeightCm(race, gender, actualRsp);
-        }
-        catch (KeyNotFoundException ex)
-        {
-            _logger.LogDebug("RSP height check skipped for {name}: {msg}", pair.PlayerName, ex.Message);
+            var hasPlayerGlamourer = charaData.GlamourerData.TryGetValue(API.Data.Enum.ObjectKind.Player, out var glamourerPlayerData)
+                && !string.IsNullOrEmpty(glamourerPlayerData);
+            // Empty appearance data: nothing to measure, let the apply through (same as before).
+            if (!hasPlayerGlamourer)
+            {
+                _logger.LogDebug("No glamourer Player data for {name}, skipping RSP height check", pair.PlayerName);
+                return true;
+            }
+            // Data was present but unreadable: do not fail-open past the height filter.
+            _logger.LogWarning("Height data for {name} ({uid}) could not be read; treating as unmeasurable", pair.PlayerName, pair.UserData.AliasOrUID);
+            var pauseDuration = _playerPerformanceConfigService.Current.PauseDurationAutoPauseExceedingHeightThresholds;
+            if (shouldWarn || (doAutoPausing && shouldWarnOnPaused))
+            {
+                var extra = doAutoPausing
+                    ? " They have been automatically paused " + GetPauseDurationText(pauseDuration)
+                    : " ";
+                _mediator.Publish(new NotificationMessage($"{pair.PlayerName} ({pair.UserData.AliasOrUID}) height data unreadable",
+                    $"Player {pair.PlayerName} ({pair.UserData.AliasOrUID}) sent appearance data that could not be measured for the height filter." + extra +
+                    "They were not compared against your height threshold.",
+                    MareConfiguration.Models.NotificationType.Warning, Pair: pair));
+            }
+            if (doAutoPausing)
+            {
+                _mediator.Publish(new PauseMessage(pair.UserData, PauseReason.ThresholdHeight, pauseDuration));
+                return false;
+            }
             return true;
         }
         var maxThreshold = maxVanillaHeight * (multiMax / 100f);
@@ -349,6 +351,68 @@ public class PlayerPerformanceService
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Updates <see cref="Pair.LastAppliedBaseHeightCm"/> from the same customize + RSP path as the height filter,
+    /// and <see cref="Pair.LastAppliedHeelsOffsetCm"/> from SimpleHeels data. The filter itself never uses heels.
+    /// </summary>
+    public void UpdateHeightCache(Pair pair, CharacterData charaData)
+    {
+        try
+        {
+            pair.LastAppliedBaseHeightCm = TryGetBaseHeightCm(charaData, out var height) ? height : null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Height cache: base height parse failed for {name}", pair.PlayerName);
+            pair.LastAppliedBaseHeightCm = null;
+        }
+        try
+        {
+            pair.LastAppliedHeelsOffsetCm = HeelsOffset.TryGetOffsetCm(charaData.HeelsData, out var heels) ? heels : null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Height cache: heels parse failed for {name}", pair.PlayerName);
+            pair.LastAppliedHeelsOffsetCm = null;
+        }
+    }
+
+    /// <summary>Base character height in centimetres from Glamourer customize data and RSP, or false if it cannot be measured.</summary>
+    public bool TryGetBaseHeightCm(CharacterData charaData, out float actualHeight)
+        => TryGetBaseHeightCm(charaData, out actualHeight, out _);
+
+    /// <summary>Same as <see cref="TryGetBaseHeightCm(CharacterData, out float)"/>, also returning vanilla max height for the filter.</summary>
+    public bool TryGetBaseHeightCm(CharacterData charaData, out float actualHeight, out float maxVanillaHeight)
+    {
+        actualHeight = 0;
+        maxVanillaHeight = 0;
+        try
+        {
+            if (!charaData.GlamourerData.TryGetValue(API.Data.Enum.ObjectKind.Player, out var glamourerPlayerData) || string.IsNullOrEmpty(glamourerPlayerData))
+                return false;
+            var (race, gender, height) = GlamourerDecoder.GetRaceAndGender(glamourerPlayerData);
+            bool hasMin = false, hasMax = false;
+            float minRsp = 0, maxRsp = 0;
+            // Empty manip data has no RSP overrides; skip the decoder (it can throw on empty or bad input).
+            if (!string.IsNullOrEmpty(charaData.ManipulationData))
+                ManipRsp.GetRspHeightValues(_logger, charaData.ManipulationData, race, gender, out hasMin, out minRsp, out hasMax, out maxRsp);
+            ManipRsp.GetDefaultRspValues(race, gender, out var defaultRspMin, out var defaultRspMax);
+            var minVal = hasMin ? minRsp : defaultRspMin;
+            var maxVal = hasMax ? maxRsp : defaultRspMax;
+            var actualRsp = ManipRsp.GetRspFromSlider(minVal, maxVal, height);
+            actualHeight = HeightConversion.GetCharacterHeightCm(race, gender, actualRsp);
+            maxVanillaHeight = HeightConversion.GetCharacterHeightCm(race, gender, defaultRspMax);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Base height could not be read; leaving it unknown");
+            actualHeight = 0;
+            maxVanillaHeight = 0;
+            return false;
+        }
     }
 
     private static string GetPauseDurationText(PauseDuration pauseDuration)

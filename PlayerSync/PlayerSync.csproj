@@ -3,12 +3,16 @@
   <PropertyGroup>
     <Authors></Authors>
     <Company></Company>
-    <Version>1.15.6.302</Version>
+    <Version>1.15.6.412</Version>
+    <PSyncUpstreamVersion>1.15.6.4</PSyncUpstreamVersion>
     <Description></Description>
     <Copyright></Copyright>
     <PackageProjectUrl>https://github.com/MareSynchronos/client</PackageProjectUrl>
     <RepositoryUrl>https://github.com/VierAI/MareSynchronosClient</RepositoryUrl><!-- public builds: SourceLink points at the public repo -->
   </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="PSyncUpstreamVersion" Value="$(PSyncUpstreamVersion)" />
+  </ItemGroup>
   <PropertyGroup Condition="'$(PSyncInternal)' == 'true'">
     <DefineConstants>$(DefineConstants);PSYNC_INTERNAL</DefineConstants>
   </PropertyGroup>

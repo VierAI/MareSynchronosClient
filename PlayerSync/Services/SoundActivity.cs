@@ -6,6 +6,7 @@ using MareSynchronos.MareConfiguration.Configurations;
 using MareSynchronos.PlayerData.Pairs;
 using MareSynchronos.Services.Mediator;
 using MareSynchronos.UI;
+using MareSynchronos.UI.Components;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -149,6 +150,82 @@ public static class SoundActivity
     /// <summary>Listed in Noises: the normal rule, or muted by you after making noise (stays listed as muted while visible).</summary>
     public static bool IsListedOrMuted(Pair pair, DateTimeOffset now)
         => IsListed(pair, now) || (pair.SoundStateSince != null && (pair.UserPair?.OwnPermissions.IsDisableSounds() ?? false));
+
+    /// <summary>
+    /// Main-window Noises section: anyone who recently played a sound, with the same fade as the Noises window;
+    /// plus anyone whose sounds are silent because you muted them or their game channel is muted (with the mute reason).
+    /// A muted play is redirected and is not IsListed noise, so those people are kept while you still have their sounds muted,
+    /// but only after they actually played (or were heard while muted). People who only have .scd files are not included.
+    /// </summary>
+    public static bool IsListedInMainWindow(Pair pair, DateTimeOffset now)
+    {
+        if (IsListed(pair, now)) return true;
+        if (SoundChannelLog.HiddenByGameMute(pair.UserData.UID, now)) return true;
+        if (pair.UserPair?.OwnPermissions.IsDisableSounds() ?? false)
+            return pair.SoundStateSince != null || pair.SoundMutedPlayAt != null;
+        return false;
+    }
+
+    /// <summary>A request redirected to the mute target: no sound plays (not a noise), but they did try to play while muted.</summary>
+    public static void OnMutedPlaySeen(Pair pair, DateTimeOffset now)
+    {
+        lock (pair)
+        {
+            pair.SoundMutedPlayAt = now;
+        }
+    }
+
+    /// <summary>Someone the main-window Noises list should show: they have synced sounds, or have been heard this session.</summary>
+    public static bool IsSoundMaker(Pair pair)
+        => pair.SoundStateSince != null
+            || (pair.PSyncReceivedScdPaths is { Count: > 0 })
+            || (pair.SoundOwnScdPaths is { Count: > 0 });
+
+    /// <summary>Why this pair's sounds are silent, or null if they would be heard. Pause always blocks; a whitelist can beat sound-only mutes.</summary>
+    public static string? MuteReason(Pair pair, DateTimeOffset now)
+    {
+        if (pair.IsPaused)
+        {
+            var why = pair.GetPauseReason();
+            return string.IsNullOrWhiteSpace(why) ? "paused" : "paused (" + why + ")";
+        }
+        if (NoiseAutoMute.IsTracked(pair.UserData.UID))
+            return "blacklist auto-mute";
+        if (pair.UserPair?.OwnPermissions.IsDisableSounds() ?? false)
+            return "you muted sounds";
+        if (pair.UserPair?.OtherPermissions.IsDisableSounds() ?? false)
+            return "they disabled sound sync";
+        if (SoundChannelLog.HiddenByGameMute(pair.UserData.UID, now))
+            return "game sound channel is muted";
+        return null;
+    }
+
+    /// <summary>Hover text for a Noises row: the latest sound and, if muted, why.</summary>
+    public static string HoverDetails(Pair pair, DateTimeOffset now, IReadOnlyList<(string GamePath, DateTimeOffset At, bool Playing)>? recent)
+    {
+        var lines = new List<string>();
+        var playing = recent?.FirstOrDefault(s => s.Playing).GamePath;
+        var latest = playing ?? recent?.FirstOrDefault().GamePath ?? pair.SoundLastSustained?.GamePath;
+        if (!string.IsNullOrEmpty(latest))
+            lines.Add((playing != null ? "Playing: " : "Last sound: ") + latest);
+        else if (pair.PSyncReceivedScdPaths is { Count: > 0 } || pair.SoundOwnScdPaths is { Count: > 0 })
+            lines.Add("Has synced sounds (none recorded recently).");
+        else
+            lines.Add("No recent sound recorded.");
+
+        var reason = MuteReason(pair, now);
+        if (reason != null)
+            lines.Add("Muted: " + reason);
+        else
+            lines.Add(Describe(pair, now - (pair.SoundStateSince ?? now)));
+
+        // Whitelist only keeps files audible for your own mute and the blacklist auto-mute, not for
+        // "they disabled sound sync" or "game sound channel is muted".
+        if ((reason == "you muted sounds" || reason == "blacklist auto-mute") && recent != null
+            && recent.Any(s => NoiseFilter.Match(s.GamePath) == NoiseFilterMatch.Whitelist))
+            lines.Add("A whitelisted sound is still heard (whitelist beats sound-only mutes).");
+        return string.Join("\n", lines);
+    }
 
     /// <summary>Appends the green name-tag speaker if the option is on and the pair is ACTIVE.</summary>
     public static void AppendNamePlateSpeaker(SeStringBuilder builder, Pair pair, MareConfig config)
@@ -409,6 +486,7 @@ public static class SoundActivity
             pair.SoundState = SoundState.None;
             pair.SoundStateSince = null;
             pair.SoundFadeFirstStart = null;
+            pair.SoundMutedPlayAt = null;
             return wasActive;
         }
     }

@@ -12,4 +12,7 @@ public enum PlayerChanges
     Moodles = 9,
     PetNames = 10,
     Loci = 11,
+    // 1.15.6.407: .scd-only file change. Mods are applied without ForcedRedraw when a looping
+    // emote can be restarted from the start; otherwise the apply promotes this to ForcedRedraw.
+    SoundOnlyRefresh = 12,
 }

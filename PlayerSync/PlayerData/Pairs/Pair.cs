@@ -76,6 +76,10 @@ public class Pair
     public long LastAppliedDataTris { get; set; } = -1;
     public long LastAppliedApproximateVRAMBytes { get; set; } = -1;
     public int LastAppliedCompressedAlternates { get; set; } = -1;
+    /// <summary>Base height in cm from customize + RSP, the same source the height auto-pause filter uses. Null if unknown.</summary>
+    public float? LastAppliedBaseHeightCm { get; set; }
+    /// <summary>SimpleHeels DefaultOffset converted to cm. Null if heels data is missing or unreadable.</summary>
+    public float? LastAppliedHeelsOffsetCm { get; set; }
     public DateTimeOffset? LastLoadedSoundSinceRedrawTime { get; set; } = null;
     public string LastLoadedSoundSinceRedraw { get; set; } = string.Empty;
     public string HashedCID => _onlineUserIdentDto?.Ident ?? string.Empty;
@@ -108,6 +112,7 @@ public class Pair
                 SoundState = MareSynchronos.Services.SoundState.None;
                 SoundLoopHasSound = false;
                 SoundLastLoadAt = null;
+                SoundMutedPlayAt = null;
             }
         }
     }
@@ -116,6 +121,8 @@ public class Pair
     public bool SoundLoopHasSound { get; set; }
     /// <summary>Fork: was making noise when muted (for the unmute restore mark).</summary>
     public bool SoundNoisyAtMute { get; set; }
+    /// <summary>Last time a muted, mute-target-redirected sound request was seen for this pair. Not a noise (no sound plays), but the main-window Noises list can show them with the mute reason.</summary>
+    public DateTimeOffset? SoundMutedPlayAt { get; set; }
     /// <summary>1.15.6.206: game/file path of the last sustained (looping or long) sound loaded for the pair, re-recorded by an
     /// unmute restore so the Noises tooltip shows the sound the restored ACTIVE state stands for.
     /// 1.15.6.207: one immutable record (was two separately written strings that a background read could tear).</summary>

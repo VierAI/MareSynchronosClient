@@ -178,17 +178,28 @@ public sealed class TextureCapService : IHostedService, IDisposable
         var decisions = _classifier.Classify(job.Map, Cfg, ct);
         var caps = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var d in decisions) caps[d.Hash] = d.Cap;
-        _decisions[job.Uid] = caps;
+        foreach (var d in decisions.Where(d => d.Cap > 0).DistinctBy(d => d.Hash, StringComparer.OrdinalIgnoreCase))
+        {
+            // 1.15.6.410: a texture already within its cap is left alone (never enlarged, no copy made).
+            if (TexMipTrimmer.TryReadHeader(d.FilePath, out var header)
+                && !TextureCapTiers.NeedsReduction(header.Width, header.Height, d.Cap))
+            {
+                caps[d.Hash] = 0;
+            }
+        }
+        // Publish a snapshot so ApplyCaps never reads a dictionary that is still being mutated.
+        _decisions[job.Uid] = new Dictionary<string, int>(caps, StringComparer.OrdinalIgnoreCase);
 
         int made = 0, capped = 0;
         foreach (var d in decisions.Where(d => d.Cap > 0).DistinctBy(d => d.Hash, StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
+            if (!caps.TryGetValue(d.Hash, out var cap) || cap <= 0) continue;
             // 1706: Capped counts only textures that really have a smaller copy (already cached or made now).
-            if (Cache.TryGet(d.Hash, d.Cap, out _, out _)) { capped++; continue; }
-            if (Cache.HasFailed(d.Hash, d.Cap)) continue;
+            if (Cache.TryGet(d.Hash, cap, out _, out _)) { capped++; continue; }
+            if (Cache.HasFailed(d.Hash, cap)) continue;
             if (!File.Exists(d.FilePath)) continue;
-            var dest = Cache.PathFor(d.Hash, d.Cap);
+            var dest = Cache.PathFor(d.Hash, cap);
             if (TexMipTrimmer.TryTrim(d.FilePath, d.Cap, dest, out var before, out var w, out var h, out var reason))
             {
                 Cache.Record(d.Hash, d.Cap, new FileInfo(dest).Length);

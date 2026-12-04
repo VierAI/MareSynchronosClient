@@ -14,7 +14,9 @@ namespace MareSynchronos.UI.Components;
 
 /// <summary>
 /// "Noises" folder in the main window pair list (between Visible Stages and Visible), 1.15.5.910.
-/// Lists visible, unpaused pairs that are making noise (or whose speaker is still fading), newest first.
+/// Lists visible pairs who recently played a sound (same fade as the Noises window), and those whose sounds are muted
+/// because you paused sounds with them or whose game channel is muted. Hover shows the sound and why it is muted.
+/// People who only have .scd files and have not been heard are not listed. Stale un-muted rows drop after the fade time.
 /// Draws nothing while nobody is. Hover does a temporary focus, right-click targets (see <see cref="PairHoverTargeter"/>).
 /// </summary>
 public class DrawFolderNoises
@@ -27,34 +29,31 @@ public class DrawFolderNoises
     private readonly PairHoverTargeter _hover;
     private readonly ApiController _apiController;
     private readonly MareMediator _mediator;
+    private readonly SoundActivityTracker _tracker;
     private bool _wasHovered;
     private readonly NoiseRowOrder _rowOrder = new();
     private bool _sectionHovered;
 
-    internal DrawFolderNoises(TagHandler tagHandler, UiSharedService uiSharedService, PairManager pairManager, MareMediator mediator, MareConfigService configService, ApiController apiController)
+    internal DrawFolderNoises(TagHandler tagHandler, UiSharedService uiSharedService, PairManager pairManager, MareMediator mediator, MareConfigService configService, ApiController apiController, SoundActivityTracker tracker)
     {
         _apiController = apiController;
         _mediator = mediator;
+        _tracker = tracker;
         _tagHandler = tagHandler;
         _uiSharedService = uiSharedService;
         _pairManager = pairManager;
         _hover = new PairHoverTargeter(mediator, configService);
     }
 
-    private readonly MutedRowLinger _mutedLinger = new(); // fork: muted rows drop off 30 s after the last hover
-
     public List<Pair> GetListedPairs(PairManager pairManager, DateTimeOffset now)
     {
         var rows = new List<Pair>();
         var visible = pairManager.GetVisiblePairs();
-        _mutedLinger.Prune(visible);
         foreach (var pair in visible)
         {
-            if (pair.UserPair == null || pair.IsPaused || pair.SoundStateSince == null) continue;
-            if (!SoundActivity.IsListedOrMuted(pair, now)) continue;
-            if (pair.UserPair.OwnPermissions.IsDisableSounds() && NoiseAutoMute.IsTracked(pair.UserData.UID)) continue; // 1.15.6.206
-            if (SoundChannelLog.HiddenByGameMute(pair.UserData.UID, now)) continue; // 1.15.6.202
-            if (!_mutedLinger.Keep(pair.UserData.UID, pair.UserPair.OwnPermissions.IsDisableSounds(), now)) continue;
+            if (pair.UserPair == null) continue;
+            // Not IsSoundMaker: that also matches anyone who merely has .scd files in their sync data.
+            if (!SoundActivity.IsListedInMainWindow(pair, now)) continue;
             rows.Add(pair);
         }
         rows.Sort((a, b) => Nullable.Compare(b.SoundStateSince, a.SoundStateSince));
@@ -132,13 +131,14 @@ public class DrawFolderNoises
         ImGui.AlignTextToFramePadding();
         var name = string.IsNullOrWhiteSpace(pair.PlayerName) ? pair.UserData.AliasOrUID : pair.PlayerName;
         ImGui.TextUnformatted(name); // fork: no "(muted)" label, the mute button shows it
+        if (ImGui.IsItemHovered())
+            UiSharedService.AttachToolTip(SoundActivity.HoverDetails(pair, now, _tracker.GetRecentSounds(pair)));
 
         // Same mute/pause buttons as the Noises window, right-aligned.
         var endX = ImGui.GetWindowContentRegionMin().X + UiSharedService.GetWindowContentRegionWidth();
         var buttons = NoiseRowButtons.Draw(pair, endX, _uiSharedService, _apiController, _mediator);
 
         var rowHovered = ImGui.IsMouseHoveringRect(rowMin, rowMax) && ImGui.IsWindowHovered();
-        if (rowHovered) _mutedLinger.Touch(pair.UserData.UID, now);
         _hover.Row(pair, rowHovered, overButton: buttons.Hovered || speaker.Hovered);
     }
 }

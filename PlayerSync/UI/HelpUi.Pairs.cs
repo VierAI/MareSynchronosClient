@@ -209,11 +209,7 @@ public partial class HelpUi : WindowMediatorSubscriberBase
 
                             ImGui.TableSetColumnIndex(0);
                             ImGui.TextUnformatted(pair.UserData.UID);
-                            if (ImGui.IsItemHovered()) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-                            if (ImGui.IsItemClicked())
-                            {
-                                ImGui.SetClipboardText(pair.UserData.UID);
-                            }
+                            UiSharedService.CopyUidOnClick(pair.UserData.UID);
                             UiSharedService.AttachToolTip("Click to copy UID to clipboard");
 
                             ImGui.TableSetColumnIndex(1);
@@ -327,7 +323,7 @@ public partial class HelpUi : WindowMediatorSubscriberBase
                         {
                             ImGui.TextWrapped(dataEvent.ToLogFormat());
                         }
-                    });
+                    }, uid: pair.UserData.UID);
                 }
 
                 ImGuiHelpers.ScaledDummy(2);
@@ -441,11 +437,7 @@ public partial class HelpUi : WindowMediatorSubscriberBase
 
                             ImGui.TableSetColumnIndex(0);
                             ImGui.TextUnformatted(pair.UserData.UID);
-                            if (ImGui.IsItemHovered()) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-                            if (ImGui.IsItemClicked())
-                            {
-                                ImGui.SetClipboardText(pair.UserData.UID);
-                            }
+                            UiSharedService.CopyUidOnClick(pair.UserData.UID);
                             UiSharedService.AttachToolTip("Click to copy UID to clipboard");
 
                             ImGui.TableSetColumnIndex(1);
@@ -510,13 +502,14 @@ public partial class HelpUi : WindowMediatorSubscriberBase
         ImGui.SameLine();
         if (ImGui.Button("Search"))
         {
+            var uidOrAlias = _pairUidForDataTask.Trim();
             _ = Task.Run(async () =>
             {
                 if (_pairDataDetailTask != null && !(_pairDataDetailTask.IsCompleted || _pairDataDetailTask.IsCanceled))
                 {
                     return;
                 }
-                if (string.IsNullOrWhiteSpace(_pairUidForDataTask))
+                if (string.IsNullOrEmpty(uidOrAlias))
                 {
                     _pairDataDetailTask?.Dispose();
                     _pairDataDetailTask = null;
@@ -525,7 +518,7 @@ public partial class HelpUi : WindowMediatorSubscriberBase
                     return;
                 }
 
-                _pairDataDetailTask = PairDataDetailTask(_pairDataDetailCt.Token);
+                _pairDataDetailTask = PairDataDetailTask(uidOrAlias, _pairDataDetailCt.Token);
                 _pairDataResult = null;
                 _pairDataResult = await _pairDataDetailTask.ConfigureAwait(false);
 
@@ -641,13 +634,13 @@ public partial class HelpUi : WindowMediatorSubscriberBase
                 || message.Contains(filterText, StringComparison.OrdinalIgnoreCase));
     }
 
-    private async Task<PairDataResult?> PairDataDetailTask(CancellationToken ct)
+    private async Task<PairDataResult?> PairDataDetailTask(string uidOrAlias, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
         PairDataResult? returnData = null;
 
-        var pair = _pairManager.GetPairByAliasOrUID(_pairUidForDataTask);
+        var pair = _pairManager.GetPairByAliasOrUID(uidOrAlias);
         if (!(pair == null || !pair.IsOnline))
         {
             if (pair.IsPaused)

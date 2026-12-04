@@ -474,6 +474,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase
                                         "Otherwise on the next launch a full re-scan of the file cache database will be initiated.", ImGuiColors.DalamudYellow);
             UiSharedService.ColorTextWrapped("Warning: if the scan is hanging and does nothing for a long time, chances are high your Penumbra folder is not set up properly.", ImGuiColors.DalamudYellow);
             _uiShared.DrawCacheDirectorySetting();
+            WineAnalysisSetting.Draw(_dalamudUtilService.IsWine);
         }
 
         if (!_cacheMonitor.IsScanRunning && !string.IsNullOrEmpty(_configService.Current.CacheFolder) && _uiShared.HasValidPenumbraModPath && _cacheFolderExists)

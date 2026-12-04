@@ -1,5 +1,6 @@
 ﻿using MareSynchronos.MareConfiguration;
 using System.Net;
+using System.Threading;
 
 namespace MareSynchronos.WebAPI.Files.Models;
 
@@ -46,20 +47,25 @@ public class ProgressableStreamContent : StreamContent
         base.Dispose(disposing);
     }
 
-    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    // HttpClient on .NET 5+ calls the CancellationToken overload. StreamContent implements
+    // that itself and does not call this two-argument method, so we forward to the override below.
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        => SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
     {
         PrepareContent();
 
         var buffer = new byte[_bufferSize];
         var size = _streamToWrite.Length;
-        var uploaded = 0;
+        long uploaded = 0;
 
         using (_streamToWrite)
         try
         {
             while (true)
             {
-                var length = await _streamToWrite.ReadAsync(buffer).ConfigureAwait(false);
+                var length = await _streamToWrite.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
                 if (length <= 0)
                 {
                     break;
@@ -67,17 +73,17 @@ public class ProgressableStreamContent : StreamContent
 
                 uploaded += length;
                 _progress?.Report(new UploadProgress(uploaded, size));
-                await stream.WriteAsync(buffer.AsMemory(0, length)).ConfigureAwait(false);
+                await stream.WriteAsync(buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
 
                 if (_mareConfigService.Current.DebugThrottleUploads)
                 {
-                    await Task.Delay(100).ConfigureAwait(false);
+                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
                 }
             }
         }
         finally
         {
-            // 1211: what this upload actually sent goes to the usage graph once, when it ends or is cancelled
+            // What this upload actually sent goes to the usage graph once, when it ends or is cancelled.
             MareSynchronos.Services.Usage.TransferUsage.AddUpload(uploaded);
         }
     }

@@ -958,6 +958,9 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             int maxAttempts = 10;
             int attempts = 0;
             ActiveCompressionRedirects.Clear();
+            // 1.15.6.409 (PFAF-10): evict cached files that are empty or no longer the size they were cached at, so the
+            // calculation below sees them as missing and downloads them again (capped per file).
+            await PSyncEvictBrokenCacheFilesAsync(applicationBase, charaData, cancellationToken).ConfigureAwait(false);
             // This part does a ton of lifting, but basically checks for mod files we do not have yet that we will need for this pair
             (toDownloadReplacements, locallyPresentFiles, moddedPaths) = await TryCalculateModdedDictionary(applicationBase, charaData,
                 compressedAlternateUsage, ActiveCompressionRedirects, cancellationToken).ConfigureAwait(false);
@@ -1054,6 +1057,17 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
 
             if (toDownloadReplacements.Count > 0)
             {
+                // 1.15.6.409 (PFAF-10): do not apply (and redraw) with files still missing that could still arrive. Hold
+                // up to DownloadGate.MaxHolds times per data version, then go ahead with what is there.
+                var stillFetchable = toDownloadReplacements.Count(c => !_downloadManager.ForbiddenTransfers.Exists(f => string.Equals(f.Hash, c.Hash, StringComparison.OrdinalIgnoreCase))
+                    && !PSyncFileSafety.IsRefusedForPair(Pair.UserData.UID, c.Hash));
+                if (PSyncShouldHoldIncompleteApply(charaData, stillFetchable))
+                {
+                    Logger.LogInformation("[BASE-{appBase}] Holding apply for {pair}: {count} file(s) still missing after download, will retry",
+                        applicationBase, Pair.PairUIDName, stillFetchable);
+                    throw new PairDataApplicationException(PairDataExceptionReason.FilesIncomplete, $"{stillFetchable} file(s) still missing after download");
+                }
+
                 MissingFiles.Clear();
 
                 foreach (var missing in toDownloadReplacements)
@@ -1461,7 +1475,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        var orderedCharacterChanges = characterChanges.OrderBy(change => (int)change).ToArray();
+        var orderedCharacterChanges = CharacterChangeSet.Order(characterChanges);
 
         // calculate plugin data before calling Framework thread
 
@@ -1517,9 +1531,16 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         {
             Array.Empty<PlayerChanges>(), // Penumbra stage: no PlayerChanges of its own, runs when mods/manips need updating
             orderedCharacterChanges.Where(change => change == PlayerChanges.Glamourer).ToArray(),
-            orderedCharacterChanges.Where(change => change != PlayerChanges.Glamourer && change != PlayerChanges.ForcedRedraw).ToArray(),
+            orderedCharacterChanges.Where(change => change != PlayerChanges.Glamourer && change != PlayerChanges.ForcedRedraw && change != PlayerChanges.SoundOnlyRefresh).ToArray(),
             orderedCharacterChanges.Where(change => change == PlayerChanges.ForcedRedraw).Take(1).ToArray(), // hash set so this should only ever be one, but just in case someone changes it
         };
+
+        // 1.15.6.407: a sound-only change skips ForcedRedraw only when a looping emote can be
+        // restarted from the start (so the new .scd actually plays). Otherwise promote to a redraw.
+        await MaybePromoteSoundOnlyRefreshAsync(characterChanges, changeGroup, objectKind, cancellationToken).ConfigureAwait(false);
+        // 1.15.6.408 (407 M1): promotion may add ForcedRedraw after the snapshot above was taken.
+        // Refresh it so any later use of the ordered list sees the live set.
+        orderedCharacterChanges = CharacterChangeSet.Order(characterChanges);
 
         var penumbraCollection = _penumbraCollection!.Value;
         var updateModdedPaths = dataApplication.UpdateModdedPaths;
@@ -1531,6 +1552,18 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         Logger.LogTrace("Number of pending data applications via IPCs: {count}", Volatile.Read(ref _pendingDataIpcCounts));
         try
         {
+            // 1.15.6.409 (PFAF-10): a held redraw while this player's files are still downloading. The apply after the
+            // download redraws once with the complete set (redraws coalesce into that one).
+            // 1.15.6.410 (409 L3): the hold ends after RedrawHoldGate.MaxHold so a stuck download cannot block a redraw for good.
+            if (CharacterChangeSet.ShouldWaitAfterRedraw(objectKind == ObjectKind.Player, characterChanges) && PSyncRedrawHeldByDownload())
+            {
+                Logger.LogDebug("[{applicationId}] Redraw for {pair} held, a download for this player is still running", applicationId, Pair.PairUIDName);
+                throw new PairDataApplicationException(PairDataExceptionReason.FilesIncomplete, "Redraw held while a download for this player is still running");
+            }
+
+            var applyReachedEnd = false;
+            // 1.15.6.410 (409 L4): true only when THIS apply turned IsRedrawingViaIpcRequest on, so it only turns off its own flag.
+            var redrawFlagSetHere = false;
             await _dataApplicationGate.WaitAsync(Pair, cancellationToken).ConfigureAwait(false);
             try
             {
@@ -1651,11 +1684,16 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                                             if (objectKind == ObjectKind.Player)
                                             {
                                                 _charaHandler.IsRedrawingViaIpcRequest = true;
+                                                redrawFlagSetHere = true;
                                             }
+#if PSYNC_INTERNAL
+                                            if (objectKind == ObjectKind.Player) EmoteSoundRestart.LogPoseDiag(Logger, "before-redraw", characterAddress, Pair.UserData.AliasOrUID);
+#endif
                                             var redrawRequested = IIpcCaller.GetIPCTimeToCompletion(() => _ipcManager.Penumbra.RedrawOnFramework(Logger, applicationId, characterAddress), out redrawTime);
                                             if (!redrawRequested && objectKind == ObjectKind.Player)
                                             {
                                                 _charaHandler.IsRedrawingViaIpcRequest = false;
+                                                redrawFlagSetHere = false;
 
                                                 throw new PairDataApplicationException(PairDataExceptionReason.IpcInvocationError, "Penumbra redraw request failed");
                                             }
@@ -1721,11 +1759,13 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                 }
                 if (nonPlayerObjectAndNull)
                 {
+                    applyReachedEnd = true;
                     return penumbraApplied;
                 }
                 
                 // we can't simply wait for the IsRedrawingViaIpcRequest to turn false because the character could become invalid
-                if (objectKind == ObjectKind.Player && orderedCharacterChanges.Contains(PlayerChanges.ForcedRedraw))
+                // 1.15.6.410 (409 L1): one helper takes the LIVE set (a HashSet; the ordered snapshot is an array and does not compile here).
+                if (CharacterChangeSet.ShouldWaitAfterRedraw(objectKind == ObjectKind.Player, characterChanges))
                 {
                     try
                     {
@@ -1734,7 +1774,11 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                     }
                     finally
                     {
-                        _charaHandler.IsRedrawingViaIpcRequest = false;
+                        if (redrawFlagSetHere)
+                        {
+                            _charaHandler.IsRedrawingViaIpcRequest = false;
+                            redrawFlagSetHere = false;
+                        }
                     }
 
                     // Fork: the redraw rebuilds the skeleton, so Customize+ and Heels applied before it can land on a half-built
@@ -1744,9 +1788,29 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                         await ReapplyScaleAndHeelsAfterRedrawAsync(applicationId, charaData, cancellationToken).ConfigureAwait(false);
                     }
                 }
+                applyReachedEnd = true;
             }
             finally
             {
+                // 1.15.6.409 (408 I1): the redraw flag never stays set when the apply stops between the redraw request
+                // and the wait (throw, cancel, or a failed change group).
+                // 1.15.6.410 (409 L4): only when this apply set it; another apply's flag or a cutscene halt is left alone.
+                if (redrawFlagSetHere && _charaHandler != null)
+                {
+                    _charaHandler.IsRedrawingViaIpcRequest = false;
+                }
+                // 1.15.6.409 (PFAF-10): an apply that did not finish drops its queued redraw. The 5:48 AM crash followed a
+                // queued redraw for a player who had despawned going to the next player spawned at the same address.
+                if (!applyReachedEnd)
+                {
+                    _ipcManager.Penumbra.CancelDeferredRedraws(applicationId);
+                }
+                else
+                {
+                    // 1.15.6.411 (410 L1): a finished apply ends any hold timer. A held (thrown) apply must not reset it,
+                    // or the 60 s limit would restart on every retry; the timer is also keyed by the download task.
+                    _psyncRedrawHold.Reset();
+                }
                 _dataApplicationGate.Release();
             }
 

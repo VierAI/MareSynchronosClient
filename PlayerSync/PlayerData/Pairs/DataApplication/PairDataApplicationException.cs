@@ -8,7 +8,9 @@ public enum PairDataExceptionReason
     InvalidCharacterState,
     ApplicationTaskRunning,
     ThresholdViolation,
-    IpcInvocationError
+    IpcInvocationError,
+    // 1.15.6.409 (PFAF-10): files for the player are still downloading or missing; retried with backoff.
+    FilesIncomplete
 }
 
 public class PairDataApplicationException : Exception

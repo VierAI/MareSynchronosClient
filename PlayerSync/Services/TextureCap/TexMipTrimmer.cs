@@ -13,6 +13,15 @@ public static class TexMipTrimmer
 
     public readonly record struct TexInfo(uint Attribute, uint Format, int Width, int Height, int Depth, int MipCount, int ArraySize);
 
+    /// <summary>A plain 2D .tex header: type bits, a format we know, sane sizes and mip count.</summary>
+    public static bool LooksLikeTexHeader(byte[] b)
+    {
+        if (b.Length < HeaderSize) return false;
+        var info = Parse(b);
+        return (info.Attribute & TextureTypeMask) == TextureType2D && MipSize(info.Format, Math.Max(1, info.Width), Math.Max(1, info.Height)) >= 0
+            && info.Width > 0 && info.Height > 0 && info.MipCount is >= 1 and <= 13;
+    }
+
     public static bool TryReadHeader(string path, out TexInfo info)
     {
         info = default;

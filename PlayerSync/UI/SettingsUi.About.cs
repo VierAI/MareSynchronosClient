@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Utility;
 using MareSynchronos.UI.ModernUi;
 using System.Numerics;
+using System.Reflection;
 
 
 namespace MareSynchronos.UI;
@@ -22,6 +23,15 @@ public partial class SettingsUi
     {
         About
     }
+
+    private string? _playerSyncUpstreamVersion;
+    private string PlayerSyncUpstreamVersion => _playerSyncUpstreamVersion ??=
+        Assembly.GetExecutingAssembly()
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => a.Key == "PSyncUpstreamVersion")
+            ?.Value is { Length: > 0 } v
+            ? v
+            : _uiShared.Version;
 
     private void DrawAboutSettings()
     {
@@ -64,7 +74,8 @@ public partial class SettingsUi
 
         using (_uiShared.HeaderFont.Push())
         {
-            ImGui.TextUnformatted($"PlayerSync version: {_uiShared.Version}");
+            ImGui.TextUnformatted($"PlayerSync version: {PlayerSyncUpstreamVersion}");
+            ImGui.TextUnformatted($"VierAI-fied version: {_uiShared.Version}");
             ImGui.TextUnformatted($"Max joinable Syncshells: {_uiShared.ApiController.ServerInfo.MaxGroupsJoinedByUser.ToString()}");
             ImGui.TextUnformatted($"Max users per Syncshell: {_uiShared.ApiController.ServerInfo.MaxGroupUserCount.ToString()}");
             ImGui.TextUnformatted($"Max MCDO slots available: {_uiShared.ApiController.ServerInfo.MaxCharaDataVanity.ToString()}");

@@ -3,6 +3,7 @@ using Dalamud.Plugin.Ipc.Exceptions;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using MareSynchronos.MareConfiguration.Models;
 using MareSynchronos.PlayerData.Handlers;
+using MareSynchronos.PlayerData.Pairs;
 using MareSynchronos.Services;
 using MareSynchronos.Services.Mediator;
 using Microsoft.Extensions.Logging;
@@ -311,7 +312,9 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
     // Fork crash guard: redraw requests by object address. Pending = sent to Penumbra, waiting for GameObjectRedrawn.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<nint, DateTime> _pendingRedraws = new();
     // Deferred = skipped because the object was mid-draw; retried on the framework thread until it is drawn.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<nint, (Guid ApplicationId, DateTime Since)> _deferredRedraws = new();
+    // 1.15.6.409 (PFAF-10): each queued redraw remembers which object it was queued for (EntityId + ObjectIndex). The game
+    // reuses object addresses, so a redraw queued for a player who despawned must not go to whoever spawns at that address.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<nint, (Guid ApplicationId, DateTime Since, uint EntityId, ushort ObjectIndex)> _deferredRedraws = new();
     private static readonly TimeSpan PendingRedrawTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DeferredRedrawTimeout = TimeSpan.FromSeconds(10);
     // 1.15.5.1414: at most one follow-up (deferred) redraw per character per window. Later requests in the window are
@@ -331,6 +334,12 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
 
     private enum CharacterRedrawBlock { None, NoDrawObject, Loading }
 
+    private static unsafe bool IsQueuedObjectStillThere(nint address, uint entityId, ushort objectIndex)
+    {
+        var gameObject = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)address;
+        return RedrawTargetCheck.IsSameObject(entityId, objectIndex, gameObject->EntityId, gameObject->ObjectIndex);
+    }
+
     public unsafe bool RedrawOnFramework(ILogger logger, Guid applicationId, nint address)
     {
         _dalamudUtil.EnsureIsOnFramework();
@@ -343,7 +352,7 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
         {
             // The earlier redraw may already be loading files from the previous collection state (e.g. mid outfit change), so folding into it can leave stale or missing parts. Queue one follow-up redraw for after it completes.
             logger.LogDebug("[{applicationId}] Redraw for object {address:X} queued, previous redraw still pending", applicationId, address);
-            _deferredRedraws.AddOrUpdate(address, (applicationId, DateTime.UtcNow), (_, old) => (applicationId, old.Since));
+            QueueDeferredRedraw(address, applicationId);
             return true;
         }
 
@@ -351,7 +360,7 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
         if (block != CharacterRedrawBlock.None)
         {
             logger.LogDebug("[{applicationId}] Redraw for object {address:X} deferred, object is {block}", applicationId, address, block);
-            _deferredRedraws.AddOrUpdate(address, (applicationId, DateTime.UtcNow), (_, old) => (applicationId, old.Since));
+            QueueDeferredRedraw(address, applicationId);
             return true;
         }
 
@@ -359,7 +368,7 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
         {
             // 1225: redraw cap per frame; the rest go out on the next frames (deferred queue, sent first next frame).
             logger.LogDebug("[{applicationId}] Redraw for object {address:X} moved to the next frame (per-frame redraw cap)", applicationId, address);
-            _deferredRedraws.AddOrUpdate(address, (applicationId, DateTime.UtcNow), (_, old) => (applicationId, old.Since));
+            QueueDeferredRedraw(address, applicationId);
             return true;
         }
 
@@ -374,6 +383,34 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
     private int _redrawsThisFrame;
     // 1228 RedrawCap legacy (pre-1225): no per-frame cap, every redraw goes out in the frame it is asked for.
     private bool RedrawCapReached => false; // 1.15.5.1412: per-frame redraw cap reverted to upstream (no cap; Penumbra semaphore of 4 stays)
+
+    private unsafe void QueueDeferredRedraw(nint address, Guid applicationId)
+    {
+        var gameObject = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)address;
+        var entityId = gameObject->EntityId;
+        var objectIndex = gameObject->ObjectIndex;
+        _deferredRedraws.AddOrUpdate(address, (applicationId, DateTime.UtcNow, entityId, objectIndex),
+            (_, old) => RedrawTargetCheck.IsSameObject(old.EntityId, old.ObjectIndex, entityId, objectIndex)
+                ? (applicationId, old.Since, entityId, objectIndex)
+                : (applicationId, DateTime.UtcNow, entityId, objectIndex));
+    }
+
+    /// <summary>1.15.6.409 (PFAF-10): drop queued redraws of an application that failed or was abandoned (for example the
+    /// player despawned mid-apply). The retry queues its own redraw for the right object.</summary>
+    public int CancelDeferredRedraws(Guid applicationId)
+    {
+        if (applicationId == Guid.Empty || _deferredRedraws.IsEmpty) return 0;
+        var removed = 0;
+        foreach (var entry in _deferredRedraws)
+        {
+            if (entry.Value.ApplicationId == applicationId && _deferredRedraws.TryRemove(entry))
+            {
+                removed++;
+                Logger.LogDebug("[{applicationId}] Deferred redraw for {address:X} dropped, its application did not finish", applicationId, entry.Key);
+            }
+        }
+        return removed;
+    }
 
     private unsafe void SendRedraw(nint address)
     {
@@ -394,6 +431,14 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
                 _deferredRedraws.TryRemove(address, out _);
                 _lastFollowUpRedraw.TryRemove(address, out _);
                 Logger.LogDebug("[{applicationId}] Deferred redraw for {address:X} dropped, object gone", entry.ApplicationId, address);
+                continue;
+            }
+            if (!IsQueuedObjectStillThere(address, entry.EntityId, entry.ObjectIndex))
+            {
+                // 1.15.6.409 (PFAF-10): the address now holds a different object (slot reused after a despawn).
+                _deferredRedraws.TryRemove(address, out _);
+                _lastFollowUpRedraw.TryRemove(address, out _);
+                Logger.LogDebug("[{applicationId}] Deferred redraw for {address:X} dropped, a different object is at that address now", entry.ApplicationId, address);
                 continue;
             }
             if (_pendingRedraws.TryGetValue(address, out var sentAt) && DateTime.UtcNow - sentAt < PendingRedrawTimeout) continue;

@@ -67,7 +67,7 @@ public sealed class TransferUsageView
     {
         Refresh();
         ImGui.TextUnformatted(_header);
-        UiSharedService.AttachToolTip("PlayerSync file transfers only (compressed bytes as sent over the network). The server connection itself is not counted.");
+        UiSharedService.AttachToolTip("PlayerSync file transfers only (compressed bytes actually sent over the network). Files the server already has are not sent again and are not counted. The server connection itself is not counted.");
 
         var width = Math.Max(200f, ImGui.GetContentRegionAvail().X);
         var size = new Vector2(width, 120 * ImGuiHelpers.GlobalScale);
@@ -129,7 +129,7 @@ public sealed class TransferUsageView
     private void DrawMonths(float width)
     {
         ImGui.TextUnformatted("Monthly totals (last 12 months)");
-        UiSharedService.AttachToolTip("Same counting as the graph above: each transfer is added to the month (local time) it finished or was cancelled. Months from before this view existed are seeded from the session history.");
+        UiSharedService.AttachToolTip("Same counting as the graph above: each transfer is added to the month (local time) it finished or was cancelled. Uploaded is only the compressed bytes actually sent; files the server already had are not uploaded again and are not counted. Months from before this view existed are seeded from the session history.");
         var scale = ImGuiHelpers.GlobalScale;
         var height = 120 * scale;
         var labelH = ImGui.GetTextLineHeight();

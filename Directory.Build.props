@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <RepositoryUrl>https://github.com/VierAI/MareSynchronosClient</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(CI)' == 'true'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+</Project>

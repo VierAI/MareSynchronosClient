@@ -100,9 +100,11 @@ public class IdDisplayHandler
         {
             ImGui.AlignTextToFramePadding();
 
+            var (usePairColor, pairColor) = _uiSharedService.GetPairNameColorForUiList(pair);
             var highlighter = _uiSharedService.ShouldHighlightOnHover(pair);
 
             using (ImRaii.PushFont(UiBuilder.MonoFont, textIsUid))
+            using (ImRaii.PushColor(ImGuiCol.Text, pairColor, usePairColor))
             {
                 using (ImRaii.PushColor(ImGuiCol.Text, UiSharedService.Color(highlighter.Item2), highlighter.Item1))
                 {

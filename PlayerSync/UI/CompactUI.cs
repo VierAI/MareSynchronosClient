@@ -69,7 +69,7 @@ public class CompactUi : WindowMediatorSubscriberBase
         ServerConfigurationManager serverManager, MareMediator mediator, FileUploadManager fileTransferManager,
         TagHandler tagHandler, DrawEntityFactory drawEntityFactory, SelectTagForPairUi selectTagForPairUi, SelectPairForTagUi selectPairForTagUi,
         PerformanceCollectorService performanceCollectorService, IpcManager ipcManager, CharacterAnalyzer characterAnalyzer, 
-        PlayerPerformanceConfigService playerPerformanceConfig, ServerConfigurationManager serverConfigurationManager, PairInviteManager pairRequestManager)
+        PlayerPerformanceConfigService playerPerformanceConfig, ServerConfigurationManager serverConfigurationManager, PairInviteManager pairRequestManager, SoundActivityTracker tracker)
         : base(logger, mediator, "###PlayerSyncMainUI", performanceCollectorService)
     {
         _uiSharedService = uiShared;
@@ -144,16 +144,16 @@ public class CompactUi : WindowMediatorSubscriberBase
 
         _drawFolders = GetDrawFolders().ToList();
         _stagesFolder = _drawEntityFactory.CreateDrawFolderStages();
-        _noisesFolder = new DrawFolderNoises(_tagHandler, _uiSharedService, _pairManager, Mediator, _configService, _apiController);
+        _noisesFolder = new DrawFolderNoises(_tagHandler, _uiSharedService, _pairManager, Mediator, _configService, _apiController, tracker);
 
         string ver = _uiSharedService.Version;
 
 #if DEBUG
         string dev = "Dev Build";
-        WindowName = $"PlayerSync (VierAI-fied) {dev} ({ver}-VierAI)###PlayerSyncMainUI";
+        WindowName = $"PlayerSync {dev} ({ver}-VierAI)###PlayerSyncMainUI";
         Toggle();
 #else
-        WindowName = "PlayerSync (VierAI-fied) " + ver + "-VierAI###PlayerSyncMainUI";
+        WindowName = "PlayerSync " + ver + "-VierAI###PlayerSyncMainUI";
 #endif
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = true);
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
@@ -629,13 +629,14 @@ public class CompactUi : WindowMediatorSubscriberBase
 
         var allPairs = _pairManager.PairsWithGroups
             .ToDictionary(k => k.Key, k => k.Value);
+        var filter = _tabMenu.Filter.Trim();
         var filteredPairs = allPairs
             .Where(p =>
             {
-                if (_tabMenu.Filter.IsNullOrEmpty()) return true;
-                return p.Key.UserData.AliasOrUID.Contains(_tabMenu.Filter, StringComparison.OrdinalIgnoreCase) ||
-                       (p.Key.GetNote()?.Contains(_tabMenu.Filter, StringComparison.OrdinalIgnoreCase) ?? false) ||
-                       (p.Key.PlayerName?.Contains(_tabMenu.Filter, StringComparison.OrdinalIgnoreCase) ?? false);
+                if (filter.IsNullOrEmpty()) return true;
+                return p.Key.UserData.AliasOrUID.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                       (p.Key.GetNote()?.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                       (p.Key.PlayerName?.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false);
             })
             .ToDictionary(k => k.Key, k => k.Value);
 

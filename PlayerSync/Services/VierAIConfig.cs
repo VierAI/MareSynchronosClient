@@ -1,5 +1,6 @@
 using MareSynchronos.MareConfiguration;
 using MareSynchronos.MareConfiguration.Configurations;
+using MareSynchronos.Services.TextureCap;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
@@ -50,7 +51,17 @@ public class VierAIConfig
     // Seconds a noise entry takes to fade out and drop from the Noises window / folder (10-300).
     public int NoisesFadeSeconds { get; set; } = 60;
 
-    // Seconds a muted row stays in the Noises window after the mouse last hovered it (5-300).
+    // 1.15.6.406: when only .scd file replacements change, update the Penumbra temp collection
+    // and skip the full character redraw (DJs changing tracks no longer disappear).
+    // On by default in internal builds. A sound already playing from the same game path may keep
+    // the old file until it is played again.
+#if PSYNC_INTERNAL
+    public bool SkipRedrawOnSoundOnlyChanges { get; set; } = true;
+#else
+    public bool SkipRedrawOnSoundOnlyChanges { get; set; } = false;
+#endif
+
+    // Kept so old vierai-config.json still loads. The 403 UI no longer uses this: the Noises window lists only active or recent sounds.
     public int NoisesMutedHideSeconds { get; set; } = 15;
 
     // 1.15.6.202: hide Noises entries whose sounds only play on game sound channels you muted (or set to 0), or when Master is off.
@@ -96,12 +107,28 @@ public class VierAIConfig
     // from the model bounding box (1.0 = 1 metre); a texture uses the LARGEST model it is on. Shrunk copies are made in the
     // background by dropping mip levels (no recompression) into <cache>/downscaled and used from the next apply.
     public bool TextureCapEnabled { get; set; } = false;
+    // 1.15.6.410: four independent tiers replace the Tiny/Small/Medium rules. A tier that is on shrinks textures on models up to
+    // its cm (longest bounding-box side) so the texture's longest side is at most the tier's px. Smallest matching px wins.
+    public bool TextureCap256Enabled { get; set; } = TextureCapTiers.DefaultEnabled(256);
+    public float TextureCap256MaxCm { get; set; } = TextureCapTiers.DefaultCm(256);
+    public bool TextureCap512Enabled { get; set; } = TextureCapTiers.DefaultEnabled(512);
+    public float TextureCap512MaxCm { get; set; } = TextureCapTiers.DefaultCm(512);
+    public bool TextureCap1024Enabled { get; set; } = TextureCapTiers.DefaultEnabled(1024);
+    public float TextureCap1024MaxCm { get; set; } = TextureCapTiers.DefaultCm(1024);
+    public bool TextureCap2048Enabled { get; set; } = TextureCapTiers.DefaultEnabled(2048);
+    public float TextureCap2048MaxCm { get; set; } = TextureCapTiers.DefaultCm(2048);
+    // Legacy (409 and older) Tiny/Small/Medium rules. Not shown or used any more; read once to fill the tiers above, and still
+    // written so a rollback to an older build keeps its old settings.
     public float TextureCapTinyMaxCm { get; set; } = 1f;
     public int TextureCapTinyPx { get; set; } = 512;
     public float TextureCapSmallMaxCm { get; set; } = 5f;
     public int TextureCapSmallPx { get; set; } = 1024;
     public float TextureCapMediumMaxCm { get; set; } = 20f;
     public int TextureCapMediumPx { get; set; } = 2048;
+    /// <summary>Texture pixel sizes (256/512/1024/2048) each model-size rule applies to. Null = not migrated yet.</summary>
+    public int[]? TextureCapTinyApplyTo { get; set; }
+    public int[]? TextureCapSmallApplyTo { get; set; }
+    public int[]? TextureCapMediumApplyTo { get; set; }
     public int TextureCapEyeFloorPx { get; set; } = 2048;
     public int TextureCapWorkerThreads { get; set; } = 1;
     public List<string> TextureCapExemptUIDs { get; set; } = new();
@@ -132,6 +159,88 @@ public class VierAIConfig
     /// restart the right-click override can still find the paused player until the pause expires. Expired entries are
     /// pruned on load and by the auto-unpause check.</summary>
     public List<VierAITempPause> TempPauses { get; set; } = new();
+
+    public static readonly int[] TextureCapSizeChoices = [256, 512, 1024, 2048];
+
+    /// <summary>Sizes the old single cap would shrink: every standard size larger than the cap, and 2048 when the cap is 2048 (covers 2048+).</summary>
+    public static int[] DefaultApplyToFromCap(int capPx)
+    {
+        var list = new List<int>();
+        foreach (var s in TextureCapSizeChoices)
+        {
+            if (s > capPx) list.Add(s);
+        }
+        if (capPx >= 2048 && !list.Contains(2048)) list.Add(2048);
+        return list.ToArray();
+    }
+
+    public void MigrateTextureCapApplyTo()
+    {
+        TextureCapTinyApplyTo ??= DefaultApplyToFromCap(TextureCapTinyPx);
+        TextureCapSmallApplyTo ??= DefaultApplyToFromCap(TextureCapSmallPx);
+        TextureCapMediumApplyTo ??= DefaultApplyToFromCap(TextureCapMediumPx);
+    }
+
+    public TextureCapTiers.Tier[] TextureCapTierList() =>
+    [
+        new(256, TextureCap256Enabled, TextureCap256MaxCm),
+        new(512, TextureCap512Enabled, TextureCap512MaxCm),
+        new(1024, TextureCap1024Enabled, TextureCap1024MaxCm),
+        new(2048, TextureCap2048Enabled, TextureCap2048MaxCm),
+    ];
+
+    public void SetTextureCapTiers(IReadOnlyList<TextureCapTiers.Tier> tiers)
+    {
+        foreach (var t in tiers)
+        {
+            switch (t.Px)
+            {
+                case 256: TextureCap256Enabled = t.Enabled; TextureCap256MaxCm = t.MaxModelCm; break;
+                case 512: TextureCap512Enabled = t.Enabled; TextureCap512MaxCm = t.MaxModelCm; break;
+                case 1024: TextureCap1024Enabled = t.Enabled; TextureCap1024MaxCm = t.MaxModelCm; break;
+                case 2048: TextureCap2048Enabled = t.Enabled; TextureCap2048MaxCm = t.MaxModelCm; break;
+            }
+        }
+    }
+
+    /// <summary>The px cap for a model of this size (cm), 0 = none.</summary>
+    public int TextureCapForCm(float cm) => TextureCapTiers.PickCap(cm, TextureCapTierList());
+
+    /// <summary>Fills the four tiers from the legacy Tiny/Small/Medium rules (configs written by 409 and older).</summary>
+    public void MigrateTextureCapTiersFromLegacy()
+    {
+        MigrateTextureCapApplyTo();
+        TextureCapTiers.LegacyRule[] rules =
+        [
+            new(TextureCapTinyMaxCm, TextureCapTinyPx, TextureCapTinyApplyTo!),
+            new(TextureCapSmallMaxCm, TextureCapSmallPx, TextureCapSmallApplyTo!),
+            new(TextureCapMediumMaxCm, TextureCapMediumPx, TextureCapMediumApplyTo!),
+        ];
+        var tiers = TextureCapTiers.FromLegacy(rules);
+        SetTextureCapTiers(tiers);
+        // 1.15.6.411 (410 L2): say so when the new "smallest px wins" rule shrinks something the old rules left alone.
+        var stronger = TextureCapTiers.DescribeStrengthening(rules, tiers);
+        if (stronger != null)
+        {
+            VierAIConfigStore.StartupLog.Add(new(true, "Texture cap: your old Tiny/Small/Medium settings were converted to the four size options, and the smallest switched-on size now wins, " +
+                "so some textures are reduced more than before (" + stronger + "). Check Settings > VierAI > Texture Cap."));
+        }
+    }
+
+    /// <summary>Reads a size list. Returns null for a null, string or object value so <see cref="MigrateTextureCapApplyTo"/> can run. An explicit empty array is kept (all sizes unticked).</summary>
+    internal static int[]? ReadIntArray(JsonElement el)
+    {
+        if (el.ValueKind != JsonValueKind.Array) return null;
+        var list = new List<int>();
+        foreach (var item in el.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var n)
+                && TextureCapSizeChoices.Contains(n) && !list.Contains(n))
+                list.Add(n);
+        }
+        return list.ToArray();
+    }
+
 }
 
 /// <summary>1.15.5.1411: one temporary auto-pause: UID, PauseReason name, last known hashed content id and character name,
@@ -486,6 +595,7 @@ public static class VierAIConfigStore
         Try(nameof(VierAIConfig.AutoSyncNearbyRadius), el => target.AutoSyncNearbyRadius = Math.Clamp(el.GetSingle(), 0.1f, 3f));
         Try(nameof(VierAIConfig.AutoSyncIntroReplay), el => target.AutoSyncIntroReplay = el.GetBoolean());
         Try(nameof(VierAIConfig.NoisesFadeSeconds), el => target.NoisesFadeSeconds = Math.Clamp(el.GetInt32(), 10, 300));
+        Try(nameof(VierAIConfig.SkipRedrawOnSoundOnlyChanges), el => target.SkipRedrawOnSoundOnlyChanges = el.GetBoolean());
         Try(nameof(VierAIConfig.TextureCapEnabled), el => target.TextureCapEnabled = el.GetBoolean());
         Try(nameof(VierAIConfig.TextureCapTinyMaxCm), el => target.TextureCapTinyMaxCm = el.GetSingle());
         Try(nameof(VierAIConfig.TextureCapTinyPx), el => target.TextureCapTinyPx = el.GetInt32());
@@ -494,6 +604,20 @@ public static class VierAIConfigStore
         Try(nameof(VierAIConfig.TextureCapMediumMaxCm), el => target.TextureCapMediumMaxCm = el.GetSingle());
         Try(nameof(VierAIConfig.TextureCapMediumPx), el => target.TextureCapMediumPx = el.GetInt32());
         Try(nameof(VierAIConfig.TextureCapEyeFloorPx), el => target.TextureCapEyeFloorPx = el.GetInt32());
+        Try(nameof(VierAIConfig.TextureCapTinyApplyTo), el => target.TextureCapTinyApplyTo = VierAIConfig.ReadIntArray(el));
+        Try(nameof(VierAIConfig.TextureCapSmallApplyTo), el => target.TextureCapSmallApplyTo = VierAIConfig.ReadIntArray(el));
+        Try(nameof(VierAIConfig.TextureCapMediumApplyTo), el => target.TextureCapMediumApplyTo = VierAIConfig.ReadIntArray(el));
+        target.MigrateTextureCapApplyTo();
+        foreach (var px in TextureCapTiers.Sizes)
+        {
+            var enabledName = $"TextureCap{px}Enabled";
+            var cmName = $"TextureCap{px}MaxCm";
+            Try(enabledName, el => typeof(VierAIConfig).GetProperty(enabledName)!.SetValue(target, el.GetBoolean()));
+            Try(cmName, el => typeof(VierAIConfig).GetProperty(cmName)!.SetValue(target, TextureCapTiers.ClampCm(el.GetSingle())));
+        }
+        // A file written by 409 or older has no tier fields: build the tiers from its old rules.
+        if (only == null && !root.TryGetProperty(nameof(VierAIConfig.TextureCap512Enabled), out _))
+            target.MigrateTextureCapTiersFromLegacy();
         Try(nameof(VierAIConfig.TextureCapWorkerThreads), el => target.TextureCapWorkerThreads = Math.Clamp(el.GetInt32(), 1, 2));
         Try(nameof(VierAIConfig.TextureCapExemptUIDs), el =>
         {
@@ -566,6 +690,7 @@ public static class VierAIConfigStore
             target.UIDsToPrioritize = list;
         });
     }
+
 
     private static void CopyField(VierAIConfig from, VierAIConfig to, string name)
     {

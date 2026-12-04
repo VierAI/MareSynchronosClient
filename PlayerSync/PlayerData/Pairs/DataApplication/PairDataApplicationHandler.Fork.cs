@@ -258,43 +258,137 @@ public sealed partial class PairDataApplicationHandler
         return null;
     }
 
+    /// <summary>
+    /// 1.15.6.407: after a sound-only file change, keep the ForcedRedraw skip only when a looping emote
+    /// can be restarted from the start. A Normal-mode DJ (or any other setup that is not a looping emote)
+    /// still needs a redraw or the next track will not start after the current song ends.
+    /// </summary>
+    private async Task MaybePromoteSoundOnlyRefreshAsync(HashSet<PlayerChanges> characterChanges, PlayerChanges[][] changeGroup, ObjectKind objectKind, CancellationToken cancellationToken)
+    {
+        if (objectKind != ObjectKind.Player) return;
+        if (!CharacterChangeSet.NeedsSoundOnlyPromotionCheck(characterChanges)) return;
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var looping = false;
+        try
+        {
+            looping = await _dalamudUtil.RunOnFrameworkThread(() =>
+            {
+                if (!_dalamudUtil.TryGetPlayerAddressAndIndexOnFrameworkByContentId(Pair.ContendId, out var address, out _))
+                {
+                    return false;
+                }
+
+                return _dalamudUtil.IsLiveObject(address) && EmoteSoundRestart.IsLoopingEmote(address);
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Could not read emote state for a sound-only change; falling back to ForcedRedraw");
+        }
+
+        if (looping)
+        {
+            Logger.LogDebug("Sound-only change for {pair}: looping emote will be restarted from the start without a redraw", Pair.PairUIDName);
+            return;
+        }
+
+        Logger.LogDebug("Sound-only change for {pair}: no looping emote to restart, falling back to ForcedRedraw", Pair.PairUIDName);
+        CharacterChangeSet.PromoteSoundOnlyRefresh(characterChanges, changeGroup, loopingEmote: false);
+    }
+
+    /// <summary>1.15.6.412: internal builds log one "PoseDiag" line for the pair's character (no-op in the public build).</summary>
+    private void PSyncPoseDiag(string stage, ulong contentId, string who)
+    {
+#if PSYNC_INTERNAL
+        try
+        {
+            _ = _dalamudUtil.RunOnFrameworkThread(() =>
+            {
+                _dalamudUtil.TryGetPlayerAddressAndIndexOnFrameworkByContentId(contentId, out var address, out _);
+                EmoteSoundRestart.LogPoseDiag(Logger, stage, address, who);
+            });
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "PoseDiag {stage} failed", stage);
+        }
+#endif
+    }
+
+#if PSYNC_INTERNAL
+    private async Task PSyncPoseDiagAfterNoRestartAsync(ulong contentId, string who)
+    {
+        try
+        {
+            await Task.Delay(EmoteSoundRestart.SettleDelayMs).ConfigureAwait(false);
+            PSyncPoseDiag("settle (no restart)", contentId, who);
+            await Task.Delay(1500).ConfigureAwait(false);
+            PSyncPoseDiag("late+1.5s (no restart)", contentId, who);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "PoseDiag no-restart lines failed");
+        }
+    }
+#endif
+
     /// <summary>Sound activity state and the emote sound restart after a redraw (fork features).</summary>
     private void OnForkDataApplied(Guid applicationId, CharacterData charaData, Dictionary<ObjectKind, HashSet<PlayerChanges>> updatedData)
     {
         ForkRecordApplied(charaData);
         PSyncScheduleAutoHeal(applicationId, charaData); // 1.15.6.215
         var soundRestore = Interlocked.Exchange(ref _forkSoundRestorePending, 0) == 1;
-        // Full restart only when the user asked for the sound back (unmute or Reapply Last Data); an ordinary data update
-        // (a DJ changing songs every few minutes) keeps the plain replay so the dance is not cut off each time.
-        var fullRestart = Interlocked.Exchange(ref _forkUserReapplyPending, 0) == 1 || soundRestore;
+        // Full restart only when the user asked for the sound back (unmute or Reapply Last Data), or when a sound-only
+        // change skipped the redraw and left a looping emote running. Replaying that emote in place can keep the current
+        // timeline, so the VFX that play the .scd would not spawn again; stop and play from the start instead.
+        // An ordinary redraw (including a sound-only fallback redraw) still uses the plain replay so the dance is not cut off.
+        var soundOnlyNoRedraw = updatedData.TryGetValue(ObjectKind.Player, out var soundOnlyChanges)
+            && soundOnlyChanges.Contains(PlayerChanges.SoundOnlyRefresh)
+            && !soundOnlyChanges.Contains(PlayerChanges.ForcedRedraw);
+        var userReapply = Interlocked.Exchange(ref _forkUserReapplyPending, 0) == 1;
         if (SoundActivity.OnDataApplied(Pair, charaData)) Mediator.Publish(new PairSoundActiveChangedMessage(Pair));
 
         var redrawn = updatedData.TryGetValue(ObjectKind.Player, out var changes) && changes.Contains(PlayerChanges.ForcedRedraw);
-        if ((!redrawn && !fullRestart) || !SoundActivity.ContainsSound(charaData)) return;
-
+        // 1.15.6.411 (PFAF-12): one decision (EmoteRestartPolicy, covered by the tests). Whatever it picks, EmoteSoundRestart
+        // leaves a sitting, ground-sitting, dozing or posed character alone, so the redraw of a seated friend keeps their pose.
+        var restart = EmoteRestartPolicy.Decide(redrawn, userReapply, soundRestore, soundOnlyNoRedraw, SoundActivity.ContainsSound(charaData));
         var contentId = Pair.ContendId;
         var who = Pair.UserData.AliasOrUID;
+        if (restart == EmoteRestartKind.None)
+        {
+#if PSYNC_INTERNAL
+            if (redrawn) _ = Task.Run(async () => await PSyncPoseDiagAfterNoRestartAsync(contentId, who).ConfigureAwait(false));
+#endif
+            return;
+        }
+        var fullRestart = restart == EmoteRestartKind.FullRestart;
         _ = Task.Run(async () =>
         {
             try
             {
                 // A redraw leaves a looping emote running without its sound; replay the emote once the model settled.
                 await Task.Delay(EmoteSoundRestart.SettleDelayMs).ConfigureAwait(false);
+                PSyncPoseDiag("settle", contentId, who);
                 bool replayed;
+                var poseSkipped = false;
                 if (fullRestart)
                 {
                     // Stop, let the game drop the running timeline (and the VFX that carried the sound), then play from the start.
                     ulong target = 0;
+                    var savedPose = default(EmoteSoundRestart.PoseSnapshot);
+                    var skipped = false;
                     var emoteId = await _dalamudUtil.RunOnFrameworkThread(() =>
                     {
                         if (!_dalamudUtil.TryGetPlayerAddressAndIndexOnFrameworkByContentId(contentId, out var address, out _)) return (ushort)0;
-                        return _dalamudUtil.IsLiveObject(address) ? EmoteSoundRestart.TryStopLoopingEmote(Logger, address, who, out target) : (ushort)0;
+                        return _dalamudUtil.IsLiveObject(address) ? EmoteSoundRestart.TryStopLoopingEmote(Logger, address, who, out target, out skipped, out savedPose) : (ushort)0;
                     }).ConfigureAwait(false);
+                    poseSkipped = skipped;
                     if (emoteId != 0) await Task.Delay(EmoteSoundRestart.StopToPlayDelayMs).ConfigureAwait(false);
                     replayed = emoteId != 0 && await _dalamudUtil.RunOnFrameworkThread(() =>
                     {
                         if (!_dalamudUtil.TryGetPlayerAddressAndIndexOnFrameworkByContentId(contentId, out var address, out _)) return false;
-                        return _dalamudUtil.IsLiveObject(address) && EmoteSoundRestart.PlayEmoteFromStart(Logger, address, who, emoteId, target);
+                        return _dalamudUtil.IsLiveObject(address) && EmoteSoundRestart.PlayEmoteFromStart(Logger, address, who, emoteId, target, savedPose);
                     }).ConfigureAwait(false);
                 }
                 else
@@ -305,6 +399,14 @@ public sealed partial class PairDataApplicationHandler
                         return _dalamudUtil.IsLiveObject(address) && EmoteSoundRestart.TryReplayEmote(Logger, address, who);
                     }).ConfigureAwait(false);
                 }
+                PSyncPoseDiag($"after-decision kind={restart} replayed={replayed} poseSkipped={poseSkipped}", contentId, who);
+#if PSYNC_INTERNAL
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(1500).ConfigureAwait(false);
+                    PSyncPoseDiag("late+1.5s", contentId, who);
+                });
+#endif
                 // Unmute fix: count the replayed sound right away (Penumbra may not report a new .scd load for an already loaded file),
                 // so the Noises list shows the player as making noise again without waiting for a new sound file.
                 // 1.15.5.1204: only for an unmute restore of a player who was noisy when muted; any other replay waits for a real .scd load.
@@ -313,9 +415,10 @@ public sealed partial class PairDataApplicationHandler
                 // 1.15.6.206: only with a known sound, and that sound is recorded for the Noises tooltip. Before, the restore set
                 // ACTIVE (sustained, so it lasted the whole emote loop) without recording any file: the row looked like it was
                 // playing while its tooltip said no sound files were recorded.
+                // 1.15.6.412 (411 INFO): a seated / lying friend whose restart was skipped is not marked noisy again (nothing was restarted).
                 // 1.15.6.207: one atomic read of the record, and only while that sound is still in their received data or referenced
                 // by their applied files (a sound from older data is not shown again).
-                if ((replayed || soundRestore || fullRestart) && SoundActivity.TakeNoisyAtMute(Pair) && Pair.SoundLastSustained is { } restored
+                if ((replayed || ((soundRestore || fullRestart) && !poseSkipped)) && SoundActivity.TakeNoisyAtMute(Pair) && Pair.SoundLastSustained is { } restored
                     && ((Pair.PSyncReceivedScdPaths?.Contains(restored.GamePath) ?? false) || (Pair.PSyncReferencedScdPaths?.Contains(restored.GamePath) ?? false)))
                 {
                     var changed = SoundActivity.OnSoundLoaded(Pair, DateTimeOffset.UtcNow, sustained: true);

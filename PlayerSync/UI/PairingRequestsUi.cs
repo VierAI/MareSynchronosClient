@@ -266,8 +266,8 @@ public class PairingRequestsUi : WindowMediatorSubscriberBase
         ImGui.SetCursorPosY(midY);
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(r.Name);
-        if (ImGui.IsItemHovered()) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Left)) ImGui.SetClipboardText(r.CopyId);
+        // Upstream CopyUidOnClick: copy the UID when the name is the UID. We also copy when a player name is shown (fork: the tooltip already says so).
+        UiSharedService.CopyUidOnClick(r.CopyId);
         UiSharedService.AttachToolTip(r.ShownId + UiSharedService.TooltipSeparator + "Left-click: copy ID" + Environment.NewLine + "Right-click: target");
 
         if (r.Group != null)
@@ -316,7 +316,7 @@ public class PairingRequestsUi : WindowMediatorSubscriberBase
         }
         overButton |= ImGui.IsItemHovered();
         UiSharedService.AttachToolTip("Ignore Player" + UiSharedService.TooltipSeparator + "Ignoring a player will block their requests to you." + UiSharedService.TooltipSeparator +
-            "Unblock requests in Settings -> Sync Settings -> Pair Requests.");
+            "Manage ignored UIDs in Settings -> Service -> Privacy & Access -> Account Preferences -> Pair Requests.");
 
         // Keep the full row height (avatar may be taller than the buttons).
         ImGui.SetCursorPos(new Vector2(start.X, start.Y + rowHeight + ImGui.GetStyle().ItemSpacing.Y));

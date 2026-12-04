@@ -35,14 +35,8 @@ public sealed class TextureSizeClassifier
         return FileCacheManager.IsValidFileHash(name) ? name.ToUpperInvariant() : null;
     }
 
-    public static int CapFor(float metres, VierAIConfig c)
-    {
-        var cm = metres * 100f;
-        if (cm <= c.TextureCapTinyMaxCm) return c.TextureCapTinyPx;
-        if (cm <= c.TextureCapSmallMaxCm) return c.TextureCapSmallPx;
-        if (cm <= c.TextureCapMediumMaxCm) return c.TextureCapMediumPx;
-        return 0;
-    }
+    /// <summary>1.15.6.410: the px cap for a model of this size (metres). The smallest px among the enabled tiers that reach the model.</summary>
+    public static int CapFor(float metres, VierAIConfig c) => c.TextureCapForCm(metres * 100f);
 
     /// <summary>Index/ID maps, VFX/UI, shared common textures and dummies are never resized.</summary>
     public static bool IsProtected(string texGamePath)

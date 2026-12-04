@@ -33,7 +33,7 @@ Everything in this section is VierAI's fork work, not part of the official Playe
 - Downloads window shows only active transfers with names; bars show Waiting when idle and keep a transfer's progress between file groups
 - Texture size cap (off by default): shrinks oversized textures on tiny models, judged by the model's real size; eyes keep at least 2K
 - Syncshells show how many members you can only reach through that shell, as a green (N)
-- Noises: configurable fade time (10-300 s) and muted row hide delay (5-60 s); stable row order; buttons on hover; red icon for muted rows
+- Noises: configurable fade time (10-300 s); stable row order; buttons on hover; red icon for muted rows
 - Right-click menu: Reapply Last Data moved to the top level and Send Pair Request moved into the Pair Data submenu (the Reapply and Send Pair Request actions themselves are upstream PlayerSync; VierAI only moved them)
 - *(in testing, 1216)* Right-click menu: Override auto pause for players paused by the VRAM, triangle or height threshold
 - *(in testing, 1216)* Settings > VierAI > Diagnostics: 'Allow local debug tools to read pair info' (off by default)

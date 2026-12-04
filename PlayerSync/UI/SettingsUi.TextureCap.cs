@@ -19,7 +19,7 @@ public partial class SettingsUi
         _uiShared.BigText("Texture Size Cap");
         ImGuiHelpers.ScaledDummy(2);
         UiSharedService.TextWrapped("Shrinks other players' textures that are only used on physically small models (rings, earrings, nails...). "
-            + "The size comes from each model's bounding box; a texture shared by several models uses the largest one. "
+            + "Each size below is its own switch with its own model size in cm (the longest side of the model's bounding box; a texture shared by several models uses the largest one). "
             + "Textures that can't be tied to a modded model, index/ID maps, VFX and UI are never changed.");
         UiSharedService.ColorTextWrapped("Smaller copies are made in the background by dropping mip levels (no recompression) and are used from the next time that player is applied. Original files are never changed.", ImGuiColors.DalamudYellow);
         ImGui.Dummy(new Vector2(6));
@@ -34,10 +34,38 @@ public partial class SettingsUi
         using (ImRaii.Disabled(!cfg.TextureCapEnabled))
         using (ImRaii.PushIndent())
         {
-            DrawCapRow("Tiny", () => cfg.TextureCapTinyMaxCm, v => cfg.TextureCapTinyMaxCm = v, () => cfg.TextureCapTinyPx, v => cfg.TextureCapTinyPx = v);
-            DrawCapRow("Small", () => cfg.TextureCapSmallMaxCm, v => cfg.TextureCapSmallMaxCm = v, () => cfg.TextureCapSmallPx, v => cfg.TextureCapSmallPx = v);
-            DrawCapRow("Medium", () => cfg.TextureCapMediumMaxCm, v => cfg.TextureCapMediumMaxCm = v, () => cfg.TextureCapMediumPx, v => cfg.TextureCapMediumPx = v);
-            UiSharedService.TextWrapped("Anything larger than the Medium size is not capped.");
+            ImGui.TextUnformatted("Shrink textures to at most this many pixels on their longest side, on models up to this size:");
+            var tiers = cfg.TextureCapTierList();
+            var changed = false;
+            for (var i = 0; i < tiers.Length; i++)
+            {
+                var t = tiers[i];
+                var on = t.Enabled;
+                if (ImGui.Checkbox($"{t.Px} px##texcapOn{t.Px}", ref on))
+                {
+                    tiers[i] = t with { Enabled = on };
+                    changed = true;
+                }
+                UiSharedService.AttachToolTip($"Textures on models up to the size on the right are reduced to {t.Px} px on their longest side. The aspect ratio is kept and textures already that small are left alone.");
+                ImGui.SameLine(110 * ImGuiHelpers.GlobalScale);
+                var cm = t.MaxModelCm;
+                using (ImRaii.Disabled(!on))
+                {
+                    ImGui.SetNextItemWidth(90 * ImGuiHelpers.GlobalScale);
+                    if (ImGui.DragFloat($"cm##texcapCm{t.Px}", ref cm, 0.1f, TextureCapTiers.MinCm, TextureCapTiers.MaxCm, "%.1f"))
+                    {
+                        tiers[i] = t with { Enabled = on, MaxModelCm = TextureCapTiers.ClampCm(cm) };
+                        changed = true;
+                    }
+                }
+                UiSharedService.AttachToolTip("Model size in cm: the longest side of the model's bounding box. A texture shared by several models uses the largest one.");
+            }
+            if (changed)
+            {
+                cfg.SetTextureCapTiers(tiers);
+                VierAIConfigStore.MarkDirty();
+            }
+            UiSharedService.TextWrapped("When a model matches several sizes, the smallest px that is switched on is used. Models larger than every switched-on size are not capped.");
 
             var eye = Array.IndexOf(CapSizes, cfg.TextureCapEyeFloorPx);
             if (eye < 0) eye = 3;
@@ -108,24 +136,4 @@ public partial class SettingsUi
 
     private static readonly int[] CapSizes = [256, 512, 1024, 2048];
     private static readonly string[] CapLabels = ["256", "512", "1024", "2048"];
-
-    private static void DrawCapRow(string label, Func<float> getCm, Action<float> setCm, Func<int> getPx, Action<int> setPx)
-    {
-        var cm = getCm();
-        ImGui.SetNextItemWidth(90 * ImGuiHelpers.GlobalScale);
-        if (ImGui.DragFloat($"cm  ##cm{label}", ref cm, 0.1f, 0.1f, 500f, "%.1f"))
-        {
-            setCm(Math.Clamp(cm, 0.1f, 500f));
-            VierAIConfigStore.MarkDirty();
-        }
-        ImGui.SameLine();
-        var index = Array.IndexOf(CapSizes, getPx());
-        if (index < 0) index = 2;
-        ImGui.SetNextItemWidth(90 * ImGuiHelpers.GlobalScale);
-        if (ImGui.Combo($"px max ({label})##px{label}", ref index, CapLabels, CapLabels.Length))
-        {
-            setPx(CapSizes[index]);
-            VierAIConfigStore.MarkDirty();
-        }
-    }
 }

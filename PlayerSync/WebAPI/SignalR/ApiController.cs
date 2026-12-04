@@ -70,11 +70,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IM
         Mediator.Subscribe<HubReconnectedMessage>(this, (msg) => _ = MareHubOnReconnectedAsync());
         Mediator.Subscribe<HubReconnectingMessage>(this, (msg) => MareHubOnReconnecting(msg.Exception));
         Mediator.Subscribe<CyclePauseMessage>(this, (msg) => _ = CyclePauseAsync(msg.UserData));
-        Mediator.Subscribe<PauseMessage>(this, (msg) => _ = PauseAsync(msg.UserData, msg.Reason, msg.PauseDuration));
+        Mediator.Subscribe<PauseMessage>(this, RequestPause);
         Mediator.Subscribe<UnPauseMessage>(this, (msg) => _ = UnPauseAsync(msg.UserData, msg.Notification));
-        Mediator.Subscribe<UserPairStickyPauseAndRemoveMessage>(this, (msg) => _ = UserPairStickyPauseAndRemove(msg.UserData));
         Mediator.Subscribe<ZoneSwitchEndMessage>(this, (msg) => _ = PauseServerConnection());
         Mediator.Subscribe<ResumeSyncMessage>(this, (msg) => _ = ResumeServerConnection());
+        Mediator.Subscribe<MoodlesRemoteMessage>(this, (msg) => _ = SendMoodlesRemoteApply(msg.Address, msg.Data));
 
         ServerState = ServerState.Offline;
 
@@ -513,35 +513,71 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IM
         return Task.CompletedTask;
     }
 
-    public async Task PauseAsync(UserData userData, PauseReason reason, PauseDuration? pauseDuration)
+    private void RequestPause(PauseMessage request)
     {
+        var isTimed = request.PauseDuration != null && request.PauseDuration != PauseDuration.Indefinitely;
+        if ((request.Reason is PauseReason.Manual or PauseReason.Permanent) && _mareConfigService.Current.OpenPopupOnPause && (!isTimed || _mareConfigService.Current.AddNotesForTimedPauses))
+        {
+            Mediator.Publish(new OpenPauseUserPopupMessage(request));
+
+            return;
+        }
+
+        _ = PauseAsync(request);
+    }
+
+    public async Task PauseAsync(PauseMessage request, string pauseNote = "")
+    {
+        var userData = request.UserData;
+        var reason = request.Reason;
+        var pauseDuration = request.PauseDuration;
         Logger.LogTrace("{methodName} {userData} {reason} {pauseDuration}", nameof(PauseAsync), userData, reason, pauseDuration);
 
         var uid = userData.UID;
         var pair = _pairManager.GetPairByUID(userData.UID);
-        if (pair == null)
+        if (pair == null) // we don't actually have a pair for this user
         {
             Logger.LogWarning("Called to pause pair but UID not found: {uid}", uid);
 
             return;
         }
 
-        var perm = pair.UserPair!.OwnPermissions;
+        var perm = request.Permissions ?? pair.UserPair!.OwnPermissions;
         perm.SetPaused(paused: true);
         KeepAutoMute(uid, ref perm); // 1.15.6.209
+        // Sticky permissions preserve the pause across Syncshell permission changes.
+        if (reason == PauseReason.Permanent || request.SetSticky)
+        {
+            perm.SetSticky(sticky: true);
+        }
+
         await UserSetPairPermissions(new UserPermissionsDto(userData, perm)).ConfigureAwait(false);
 
-        _serverManager.SetPauseReasonForUid(uid, reason);
-        if (pauseDuration != null && pauseDuration != PauseDuration.Indefinitely)
+        lock (_blockedPairsLock)
         {
-            _serverManager.SetPauseTimeoutForUid(uid, pauseDuration.Value);
-            // 1.15.5.1411: remember temporary auto-pauses across restarts (vierai-config.json TempPauses), same expiry as the timer.
-            if (reason is PauseReason.ThresholdHeight or PauseReason.ThresholdVram or PauseReason.ThresholdTriangles
-                && _serverManager.GetPendingPausedPairUIDs().TryGetValue(uid, out var expires))
+            if (_pairManager.GetPairByUID(uid) != pair)
             {
-                MareSynchronos.Services.VierAITempPauses.Upsert(uid, reason.ToString(), pair.HashedCID, pair.PlayerName ?? string.Empty, expires);
+                return;
+            }
+
+            _serverManager.SetPauseReasonForUid(uid, reason, pauseNote: pauseNote);
+            if (reason != PauseReason.Permanent && pauseDuration != null && pauseDuration != PauseDuration.Indefinitely)
+            {
+                _serverManager.SetPauseTimeoutForUid(uid, pauseDuration.Value);
+                // 1.15.5.1411: remember temporary auto-pauses across restarts (vierai-config.json TempPauses), same expiry as the timer.
+                if (reason is PauseReason.ThresholdHeight or PauseReason.ThresholdVram or PauseReason.ThresholdTriangles
+                    && _serverManager.GetPendingPausedPairUIDs().TryGetValue(uid, out var expires))
+                {
+                    MareSynchronos.Services.VierAITempPauses.Upsert(uid, reason.ToString(), pair.HashedCID, pair.PlayerName ?? string.Empty, expires);
+                }
+            }
+            else if (reason is PauseReason.Manual or PauseReason.Permanent)
+            {
+                _serverManager.RemovePendingPauseForUid(uid);
             }
         }
+
+        request.OnPaused?.Invoke();
     }
 
     /// <summary>1.15.6.209 (audit N7): a pause/unpause is built from the local permissions, which still read "unmuted" while a
@@ -557,6 +593,11 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IM
         Logger.LogTrace("{methodName} {userData} {notification}", nameof(UnPauseAsync), userData, notification);
 
         var uid = userData.UID;
+        if (notification && (!_serverManager.GetPendingPausedPairUIDs().TryGetValue(uid, out var pausedUntil) || pausedUntil > DateTimeOffset.UtcNow))
+        {
+            return;
+        }
+
         var pair = _pairManager.GetPairByUID(uid);
         if (pair == null)
         {
@@ -579,34 +620,18 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IM
         }
     }
 
-    // Perma pause is basically like blacklisting a user on sync
-    public async Task UserPairStickyPauseAndRemove(UserData userData)
-    {
-        var pair = _pairManager.GetPairByUID(userData.UID);
-        if (pair is null) // we don't actually have a pair for this user
-        {
-            UserPermissions newPerms = new();
-            newPerms.SetSticky(true);
-            newPerms.SetPaused(true);
-            newPerms.SetDisableAnimations(true);
-            newPerms.SetDisableSounds(true);
-            newPerms.SetDisableVFX(true);
-            await UserSetPairPermissions(new UserPermissionsDto(userData, newPerms)).ConfigureAwait(false);
-            return;
-        }
-        var perm = pair.UserPair!.OwnPermissions;
-        perm.SetPaused(paused: true);
-        perm.SetSticky(sticky: true);
-        await UserSetPairPermissions(new UserPermissionsDto(userData, perm)).ConfigureAwait(false);
-        await UserRemovePair(new(userData)).ConfigureAwait(false);
-        _serverManager.SetPauseReasonForUid(userData.UID, PauseReason.Permanent);
-    }
-
     public Task<ConnectionDto> GetConnectionDto() => GetConnectionDtoAsync(true);
 
     public async Task<ConnectionDto> GetConnectionDtoAsync(bool publishConnected)
     {
         var dto = await _mareHub!.InvokeAsync<ConnectionDto>(nameof(GetConnectionDto)).ConfigureAwait(false);
+        lock (_blockedPairsLock)
+        {
+            _blockedPairs = null;
+            _blockedPairsUnavailable = false;
+            _blockedPairsListTask = null;
+        }
+
         if (publishConnected) Mediator.Publish(new ConnectedMessage(dto));
         return dto;
     }
@@ -727,6 +752,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IM
             Logger.LogDebug("Individual Pair: {userPair}", userPair);
             _pairManager.AddUserPair(userPair);
         }
+
+        await RefreshBlockedPairsAsync().ConfigureAwait(false);
     }
 
     private async Task LoadOnlinePairsAsync()
