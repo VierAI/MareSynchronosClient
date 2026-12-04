@@ -303,10 +303,18 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
                 started = pair.TryStartFullDataApplication(applicationBase, false);
                 if (!started)
                 {
-                    Logger.LogTrace("[BASE-{appBase}] Can't apply cached data application for {pair}, another application is already running!",
-                        applicationBase, pair.PairUIDName);
+                    // 1.15.6.423: do not drop it (an unmute during the mute's redraw never restored the sound). Queue it for
+                    // when the running application ends; if that already ended, try again now.
+                    if (pair.QueueReapplyIfBusy())
+                    {
+                        Logger.LogDebug("[BASE-{appBase}] Cached data application for {pair} queued: another application is running",
+                            applicationBase, pair.PairUIDName);
+                        break;
+                    }
 
-                    break;
+                    Logger.LogTrace("[BASE-{appBase}] Can't apply cached data application for {pair}, the other application just ended; retrying",
+                        applicationBase, pair.PairUIDName);
+                    continue;
                 }
 
                 Logger.LogTrace("[BASE-{appBase}] Starting cached data application for {pair}", applicationBase, pair.PairUIDName);

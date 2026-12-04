@@ -18,7 +18,8 @@ public sealed class TextureSizeClassifier
     public sealed record MtrlInfo(string ShaderPackage, string[] TexturePaths);
 
     /// <summary>One texture file. <see cref="Cap"/> 0 means no cap.</summary>
-    public sealed record TextureDecision(string Hash, string FilePath, int Cap, float LargestModelMetres, bool Eye, string Reason);
+    /// <summary>1.15.6.421: <see cref="Clamp"/> = the clamp decided the cap (its own cache key, HASH_clampN below 4k).</summary>
+    public sealed record TextureDecision(string Hash, string FilePath, int Cap, float LargestModelMetres, bool Eye, string Reason, bool Clamp = false);
 
     // Below this the bounding box is treated as missing (some tools write zero boxes).
     private const float MinValidDimension = 0.0005f;
@@ -39,17 +40,7 @@ public sealed class TextureSizeClassifier
     public static int CapFor(float metres, VierAIConfig c) => c.TextureCapForCm(metres * 100f);
 
     /// <summary>Index/ID maps, VFX/UI, shared common textures and dummies are never resized.</summary>
-    public static bool IsProtected(string texGamePath)
-    {
-        var p = texGamePath.Replace('\\', '/').ToLowerInvariant();
-        if (p.StartsWith("vfx/", StringComparison.Ordinal) || p.StartsWith("ui/", StringComparison.Ordinal)
-            || p.StartsWith("bg/", StringComparison.Ordinal) || p.StartsWith("bgcommon/", StringComparison.Ordinal)
-            || p.Contains("/vfx/", StringComparison.Ordinal) || p.StartsWith("chara/common/texture/", StringComparison.Ordinal))
-            return true;
-        var name = Path.GetFileNameWithoutExtension(p);
-        return name.EndsWith("_id", StringComparison.Ordinal) || name.Contains("_id_", StringComparison.Ordinal)
-            || name.Contains("index", StringComparison.Ordinal) || name.Contains("dummy", StringComparison.Ordinal);
-    }
+    public static bool IsProtected(string texGamePath) => TextureCapTiers.IsProtected(texGamePath);
 
     public static bool IsEye(string texGamePath, string shaderPackage)
     {
@@ -96,10 +87,12 @@ public sealed class TextureSizeClassifier
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in gamePathToFile) map[kv.Key.Replace('\\', '/')] = kv.Value;
 
-        // 1.15.6.419 (416 audit L-2): when only the 4K clamp is on, skip model/material parsing. Read each .tex header
-        // and only cap files whose longest side is above 4096. Protected maps are left alone.
-        if (!cfg.TextureCapEnabled && cfg.TextureCapClamp4K)
-            return ClassifyClampOnly(map, ct);
+        // 1.15.6.419 (416 audit L-2): when only the clamp is on, skip model/material parsing. Read each .tex header
+        // and only cap files whose longest side is above the clamp size (1.15.6.421: 1k/2k/4k). Protected maps are left alone.
+        var clampOn = cfg.TextureCapClamp4K;
+        var clampPx = TextureCapTiers.NormalizeClampPx(cfg.TextureCapClampPx);
+        if (!cfg.TextureCapEnabled && clampOn)
+            return ClassifyClampOnly(map, clampPx, ct);
         if (!cfg.TextureCapEnabled)
             return [];
 
@@ -173,10 +166,10 @@ public sealed class TextureSizeClassifier
             {
                 var blockedReason = texReason.GetValueOrDefault(blockedPath, "blocked");
                 var protectedPath = paths.Exists(IsProtected);
-                // Unowned textures still use VRAM: the 4K clamp applies unless the file is a protected map/VFX/UI texture.
-                var blockedCap = (!protectedPath && cfg.TextureCapClamp4K) ? TextureCapTiers.Clamp4KPx : 0;
+                // Unowned textures still use VRAM: the clamp applies unless the file is a protected map/VFX/UI texture.
+                var blockedCap = (!protectedPath && clampOn) ? clampPx : 0;
                 result.Add(new TextureDecision(hash, group.Key, blockedCap, 0, false,
-                    blockedCap > 0 ? "clamped to 4K" : blockedReason));
+                    blockedCap > 0 ? TextureCapTiers.ClampReason(clampPx) : blockedReason, Clamp: blockedCap > 0));
                 continue;
             }
             var largest = paths.Max(p => texLargest[p]);
@@ -184,17 +177,19 @@ public sealed class TextureSizeClassifier
             // Tiers only apply when the size cap is on; eyes ignore the tiers and use the eye max instead (1.15.6.419).
             var cap = cfg.TextureCapEnabled ? CapFor(largest, cfg) : 0;
             cap = TextureCapTiers.ApplyEyeMax(cap, eye, cfg.TextureCapEnabled, cfg.TextureCapEyeFloorPx);
-            cap = TextureCapTiers.ApplyClamp4K(cap, cfg.TextureCapClamp4K);
+            // 1.15.6.421: the clamp size is 1k/2k/4k; the effective eye max is min(eye choice, clamp).
+            var beforeClamp = cap;
+            cap = TextureCapTiers.ApplyClamp(cap, clampOn, clampPx);
+            var byClamp = TextureCapTiers.IsClampCap(beforeClamp, cap, clampOn, clampPx);
             var reason = eye && cfg.TextureCapEnabled && cap > 0 ? "capped as an eye texture"
-                : cap == TextureCapTiers.Clamp4KPx && cfg.TextureCapClamp4K && (cfg.TextureCapEnabled ? CapFor(largest, cfg) : 0) == 0
-                ? "clamped to 4K"
+                : byClamp ? TextureCapTiers.ClampReason(clampPx)
                 : cap > 0 ? "capped by model size" : "model too large for a cap";
-            result.Add(new TextureDecision(hash, group.Key, cap, largest, eye, reason));
+            result.Add(new TextureDecision(hash, group.Key, cap, largest, eye, reason, Clamp: byClamp && !eye));
         }
 
-        // 1.15.6.416: when the 4K clamp is on, also cover received .tex files the tiers never saw (not tied to a modded
+        // 1.15.6.416: when the clamp is on, also cover received .tex files the tiers never saw (not tied to a modded
         // model). Index/ID, VFX, UI and shared textures stay untouched, same as the tiers.
-        if (cfg.TextureCapClamp4K)
+        if (clampOn)
         {
             var already = new HashSet<string>(result.Select(d => d.Hash), StringComparer.OrdinalIgnoreCase);
             foreach (var group in map.Where(kv => kv.Key.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
@@ -208,15 +203,15 @@ public sealed class TextureSizeClassifier
                     result.Add(new TextureDecision(hash, group.Key, 0, 0, false, "index/ID, VFX/UI or shared texture"));
                     continue;
                 }
-                result.Add(new TextureDecision(hash, group.Key, TextureCapTiers.Clamp4KPx, 0, false, "clamped to 4K"));
+                result.Add(new TextureDecision(hash, group.Key, clampPx, 0, false, TextureCapTiers.ClampReason(clampPx), Clamp: true));
             }
         }
 
         return result;
     }
 
-    /// <summary>4K-clamp-only: no model or material I/O. Header dimensions first; textures already within 4096 are left alone.</summary>
-    private List<TextureDecision> ClassifyClampOnly(Dictionary<string, string> map, CancellationToken ct)
+    /// <summary>Clamp-only: no model or material I/O. Header dimensions first; textures already within the clamp size are left alone.</summary>
+    private List<TextureDecision> ClassifyClampOnly(Dictionary<string, string> map, int clampPx, CancellationToken ct)
     {
         var result = new List<TextureDecision>();
         foreach (var group in map.Where(kv => kv.Key.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
@@ -226,18 +221,13 @@ public sealed class TextureSizeClassifier
             var hash = HashOf(group.Key);
             if (hash == null) continue;
             var paths = group.Select(g => g.Key).ToList();
-            if (paths.Exists(IsProtected))
-            {
-                result.Add(new TextureDecision(hash, group.Key, 0, 0, false, "index/ID, VFX/UI or shared texture"));
-                continue;
-            }
-            if (!TexMipTrimmer.TryReadHeader(group.Key, out var header)
-                || !TextureCapTiers.NeedsReduction(header.Width, header.Height, TextureCapTiers.Clamp4KPx))
-            {
-                result.Add(new TextureDecision(hash, group.Key, 0, 0, false, "already within 4K"));
-                continue;
-            }
-            result.Add(new TextureDecision(hash, group.Key, TextureCapTiers.Clamp4KPx, 0, false, "clamped to 4K"));
+            // 1.15.6.421 (419 audit I-1): the decision itself is TextureCapTiers.ClampOnlyDecision (tested); the header is only read for unprotected files.
+            var isProtected = paths.Exists(IsProtected);
+            var headerRead = false;
+            TexMipTrimmer.TexInfo header = default;
+            if (!isProtected) headerRead = TexMipTrimmer.TryReadHeader(group.Key, out header);
+            var (cap, reason) = TextureCapTiers.ClampOnlyDecision(isProtected, headerRead, header.Width, header.Height, clampPx);
+            result.Add(new TextureDecision(hash, group.Key, cap, 0, false, reason, Clamp: cap > 0));
         }
         return result;
     }

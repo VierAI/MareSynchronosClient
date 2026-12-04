@@ -17,8 +17,14 @@
     <Compile Include="..\..\PlayerSync\Services\Usage\TransferUsage.cs" Link="TransferUsage.cs" />
     <Compile Include="..\..\PlayerSync\Utils\ApplyChangeSummary.cs" Link="ApplyChangeSummary.cs" />
     <Compile Include="..\..\PlayerSync\PlayerData\Data\SoundOnlyRefresh.cs" Link="SoundOnlyRefresh.cs" />
+    <Compile Include="..\..\PlayerSync\PlayerData\Data\ReapplyAfterCurrent.cs" Link="ReapplyAfterCurrent.cs" />
     <Compile Include="..\..\PlayerSync\FileCache\CrashQuarantineRules.cs" Link="CrashQuarantineRules.cs" />
     <Compile Include="..\..\PlayerSync\Services\Crowd\PSyncBudgetOrder.cs" Link="PSyncBudgetOrder.cs" />
     <Compile Include="..\..\PlayerSync\Services\Crowd\PSyncBudgetSettings.cs" Link="PSyncBudgetSettings.cs" />
+    <!-- 1.15.6.421 (420 audit F-1): profile picture decoding -->
+    <Compile Include="..\..\PlayerSync\Utils\ImageTools.cs" Link="ImageTools.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="SixLabors.ImageSharp" Version="3.2.1" />
   </ItemGroup>
 </Project>

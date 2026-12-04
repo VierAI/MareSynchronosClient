@@ -33,7 +33,9 @@ public static class UnmuteSoundRestore
                     if (now - kv.Value >= Cooldown && !string.Equals(kv.Key, uid, StringComparison.Ordinal)) _last.TryRemove(kv.Key, out _);
                 }
             }
-            pair.ReapplyCachedDataByUser();
+            // 1.15.6.423: started, or queued until the running application (the mute's redraw) ends; only "nothing to
+            // reapply" is a failure, and then the cooldown is not used up.
+            if (!pair.ReapplyCachedDataByUser()) _last.TryRemove(uid, out _);
             return;
         }
 

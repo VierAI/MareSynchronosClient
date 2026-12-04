@@ -33,7 +33,7 @@ public partial class SettingsUi
             "A queued redraw is tied to that character, so it is never sent to someone else who appears in the same slot.",
             "Friends who are sitting, lying down, or holding a pose keep that pose when a redraw or reapply would have restarted their emote sound.",
             "When only sound files change, the character can be updated without a full redraw (see Noises); the dance is reloaded so a DJ's next track can start, and if it does not, that player is redrawn once.",
-            "Texture Cap can shrink oversized textures on small models, can clamp textures over 4K down to 4K, and can cap other players' eye textures at a chosen maximum size.",
+            "Texture Cap can shrink oversized textures on small models, can clamp textures to a chosen maximum (1k, 2k or 4k), and can cap other players' eye textures at a chosen maximum size.",
             "The Memory budget can order people within each priority tier nearest first or cheapest first (lowest VRAM), avoids flicker by favoring people who are already shown, and applies its settings only when you press Apply.",
         ]);
         DrawVierAIAboutSection("Sound",

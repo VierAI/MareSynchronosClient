@@ -294,12 +294,22 @@ public class Pair
         return DataHandler.ApplyCharacterDataAsync(applicationBase, data.CharaData, sequence, topLevelToken, forced);
     }
 
-    /// <summary>Reapply Last Data from a menu or button: forced, and never skipped by the duplicate-apply debounce.</summary>
-    public void ReapplyCachedDataByUser()
+    /// <summary>
+    /// Reapply Last Data from a menu or button: forced, and never skipped by the duplicate-apply debounce.
+    /// 1.15.6.423: while another application for this pair runs, the reapply is queued for when it ends (not dropped).
+    /// Returns false only when there is nothing to reapply.
+    /// </summary>
+    public bool ReapplyCachedDataByUser()
     {
+        if (!HasCachedData) return false;
         DataHandler?.ForkBypassDebounceOnce();
+        if (DataHandler?.PSyncQueueReapplyIfBusy(byUser: true) == true) return true;
         ReapplyCachedData(forced: true);
+        return true;
     }
+
+    /// <summary>1.15.6.423: queue a forced cached reapply for when the running application ends; false when none is running.</summary>
+    public bool QueueReapplyIfBusy() => DataHandler?.PSyncQueueReapplyIfBusy() ?? false;
 
     /// <summary>1.15.5.1217: revert this pair's applied mods (budget hold / block) but keep their data for a later reapply.</summary>
     public async Task ReleaseAppliedDataAsync(string why)

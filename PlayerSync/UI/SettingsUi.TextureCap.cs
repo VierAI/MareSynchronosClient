@@ -20,7 +20,7 @@ public partial class SettingsUi
         ImGuiHelpers.ScaledDummy(2);
         UiSharedService.TextWrapped("Shrinks other players' textures that are only used on physically small models (rings, earrings, nails...). "
             + "Each size below is its own switch with its own model size in cm (the longest side of the model's bounding box; a texture shared by several models uses the largest one). "
-            + "A separate option also reduces any of their textures above 4K down to 4K. Your own textures are never changed. "
+            + "A separate option also reduces any of their textures above a chosen maximum (1k, 2k or 4k) to that size. Your own textures are never changed. "
             + "Index/ID maps, VFX and UI are never changed.");
         UiSharedService.ColorTextWrapped("Smaller copies are made in the background by dropping mip levels (no recompression) and are used from the next time that player is applied. Original files are never changed.", ImGuiColors.DalamudYellow);
         ImGui.Dummy(new Vector2(6));
@@ -34,14 +34,32 @@ public partial class SettingsUi
         }
 
         // 1.15.6.416: independent of the size/cm tiers (not greyed out when the cap is off).
-        var clamp4k = cfg.TextureCapClamp4K;
-        if (ImGui.Checkbox("Clamp >4k to 4k", ref clamp4k))
+        // 1.15.6.421: indented under the cap, and "Clamp max texture size to [1k/2k/4k]" instead of a fixed 4k.
+        var clampPx = TextureCapTiers.NormalizeClampPx(cfg.TextureCapClampPx);
+        using (ImRaii.PushIndent())
         {
-            cfg.TextureCapClamp4K = clamp4k;
-            VierAIConfigStore.MarkDirty();
-            TextureCapService.Instance?.NotifySettingsChanged();
+            var clampOn = cfg.TextureCapClamp4K;
+            if (ImGui.Checkbox("Clamp max texture size to##texcapClamp", ref clampOn))
+            {
+                cfg.TextureCapClamp4K = clampOn;
+                VierAIConfigStore.MarkDirty();
+                TextureCapService.Instance?.NotifySettingsChanged();
+            }
+            ImGui.SameLine();
+            var clampIndex = Math.Max(0, Array.IndexOf(TextureCapTiers.ClampSizes, clampPx));
+            ImGui.SetNextItemWidth(60 * ImGuiHelpers.GlobalScale);
+            using (ImRaii.Disabled(!cfg.TextureCapClamp4K))
+            {
+                if (ImGui.Combo("##texcapClampPx", ref clampIndex, ClampLabels, ClampLabels.Length))
+                {
+                    cfg.TextureCapClampPx = TextureCapTiers.ClampSizes[clampIndex];
+                    clampPx = cfg.TextureCapClampPx;
+                    VierAIConfigStore.MarkDirty();
+                    TextureCapService.Instance?.NotifySettingsChanged();
+                }
+            }
+            _uiShared.DrawHelpText("Other players' textures larger than this size (1k = 1024, 2k = 2048, 4k = 4096 px) on either side are downscaled to it to save VRAM, keeping their aspect ratio (same method as the sizes below). This runs even when the size cap is off, and even on models too large for any size. A smaller size that is switched on still applies; sizes at or above the clamp are greyed out below because the clamp already covers them. Eye textures are kept at or under the clamp too. Index/ID maps, VFX and UI are never changed, and neither are your own textures.");
         }
-        _uiShared.DrawHelpText("Textures larger than 4096 px on either side are downscaled to 4096 to save VRAM, keeping their aspect ratio (same method as the sizes below). This runs even when the size cap is off, and even on models too large for any size. A smaller size that is switched on still applies. Your own textures are never changed.");
 
         using (ImRaii.Disabled(!cfg.TextureCapEnabled))
         using (ImRaii.PushIndent())
@@ -53,15 +71,22 @@ public partial class SettingsUi
             {
                 var t = tiers[i];
                 var on = t.Enabled;
-                if (ImGui.Checkbox($"{t.Px} px##texcapOn{t.Px}", ref on))
+                // 1.15.6.421: a clamp below 4k greys out the sizes at or above it (a 2k clamp greys out 2048); the saved switch is kept.
+                var covered = TextureCapTiers.TierCoveredByClamp(t.Px, cfg.TextureCapClamp4K, clampPx);
+                using (ImRaii.Disabled(covered))
                 {
-                    tiers[i] = t with { Enabled = on };
-                    changed = true;
+                    if (ImGui.Checkbox($"{t.Px} px##texcapOn{t.Px}", ref on))
+                    {
+                        tiers[i] = t with { Enabled = on };
+                        changed = true;
+                    }
                 }
-                UiSharedService.AttachToolTip($"Textures on models up to the size on the right are reduced to {t.Px} px on their longest side. The aspect ratio is kept and textures already that small are left alone.");
+                UiSharedService.AttachToolTip(covered
+                    ? $"Not used while the clamp is {TextureCapTiers.ClampLabel(clampPx)}: every texture is already at most {clampPx} px."
+                    : $"Textures on models up to the size on the right are reduced to {t.Px} px on their longest side. The aspect ratio is kept and textures already that small are left alone.");
                 ImGui.SameLine(110 * ImGuiHelpers.GlobalScale);
                 var cm = t.MaxModelCm;
-                using (ImRaii.Disabled(!on))
+                using (ImRaii.Disabled(!on || covered))
                 {
                     ImGui.SetNextItemWidth(90 * ImGuiHelpers.GlobalScale);
                     if (ImGui.DragFloat($"cm##texcapCm{t.Px}", ref cm, 0.1f, TextureCapTiers.MinCm, TextureCapTiers.MaxCm, "%.1f"))
@@ -80,10 +105,11 @@ public partial class SettingsUi
             }
             UiSharedService.TextWrapped("When a model matches several sizes, the smallest px that is switched on is used. Models larger than every switched-on size are not capped.");
 
-            // 1.15.6.416: label is "N px max for eye textures"; the dropdown itself shows only the px number. Values and config are unchanged.
+            // 1.15.6.421: the dropdown items read "256px", "512px", ... followed by "max for eye textures". Always selectable;
+            // with a clamp below the choice, eyes get the clamp size (min of the two). Values and config are unchanged.
             var eye = Array.IndexOf(CapSizes, cfg.TextureCapEyeFloorPx);
             if (eye < 0) eye = 3;
-            ImGui.SetNextItemWidth(70 * ImGuiHelpers.GlobalScale);
+            ImGui.SetNextItemWidth(80 * ImGuiHelpers.GlobalScale);
             if (ImGui.Combo("##texcapEyeFloor", ref eye, CapLabels, CapLabels.Length))
             {
                 cfg.TextureCapEyeFloorPx = CapSizes[eye];
@@ -91,8 +117,8 @@ public partial class SettingsUi
                 TextureCapService.Instance?.NotifySettingsChanged();
             }
             ImGui.SameLine();
-            ImGui.TextUnformatted("px max for eye textures");
-            _uiShared.DrawHelpText("Other players' eye textures larger than this size on their longest side are reduced to it, keeping their aspect ratio (same method as the sizes above). Eye textures already at or under this size are left alone. The size tiers never shrink eyes; this setting is the only cap on them. Your own textures are never changed.");
+            ImGui.TextUnformatted("max for eye textures");
+            _uiShared.DrawHelpText("Other players' eye textures larger than this size on their longest side are reduced to it, keeping their aspect ratio (same method as the sizes above). Eye textures already at or under this size are left alone. The size tiers never shrink eyes; this setting and the clamp above are the only caps on them (a 1k clamp keeps eyes at 1024 px even with 2048px chosen here). Your own textures are never changed.");
 
             ImGui.Dummy(new Vector2(4));
             ImGui.TextUnformatted("Exempt UIDs/aliases (players in the performance override list are also exempt):");
@@ -153,5 +179,6 @@ public partial class SettingsUi
     }
 
     private static readonly int[] CapSizes = [256, 512, 1024, 2048];
-    private static readonly string[] CapLabels = ["256", "512", "1024", "2048"];
+    private static readonly string[] CapLabels = ["256px", "512px", "1024px", "2048px"];
+    private static readonly string[] ClampLabels = ["1k", "2k", "4k"];
 }

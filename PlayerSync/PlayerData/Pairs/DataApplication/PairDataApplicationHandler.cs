@@ -446,18 +446,53 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
 
     public void EndDataApplcation(Guid appId)
     {
+        var runQueued = false;
+        var queuedByUser = false;
         lock (_dataApplicationRunningLock)
         {
             if (_runningApplicationId == appId)
             {
                 Logger.LogTrace("End for data application {id}", appId);
                 _runningApplicationId = null;
+                // 1.15.6.423: a reapply that was refused while this one ran (unmute during the mute redraw) runs now, once.
+                runQueued = _psyncReapplyAfterCurrent.TryTake(out queuedByUser);
             }
             else
             {
                 Logger.LogTrace("End for data application called for a different application id! Running: {id} Called: {cid}", _runningApplicationId, appId);
             }
         }
+        if (runQueued) PSyncRunQueuedReapply(queuedByUser);
+    }
+
+    // 1.15.6.423: see ReapplyAfterCurrent
+    private readonly ReapplyAfterCurrent _psyncReapplyAfterCurrent = new();
+
+    /// <summary>
+    /// 1.15.6.423: when an application is running, remember a forced cached reapply for when it ends and return true.
+    /// Returns false when nothing is running (the caller starts the reapply itself). <paramref name="byUser"/> null means
+    /// "by user if a user reapply (unmute, Reapply Last Data) is waiting".
+    /// </summary>
+    public bool PSyncQueueReapplyIfBusy(bool? byUser = null)
+    {
+        if (_psyncDisposed) return false;
+        var user = byUser ?? Volatile.Read(ref _forkUserReapplyPending) == 1;
+        lock (_dataApplicationRunningLock)
+        {
+            if (_runningApplicationId == null) return false;
+            _psyncReapplyAfterCurrent.Queue(user);
+            Logger.LogDebug("Reapply for {pair} queued until the running application {id} ends (by user: {user})", Pair.PairUIDName, _runningApplicationId, user);
+        }
+        return true;
+    }
+
+    private void PSyncRunQueuedReapply(bool byUser)
+    {
+        if (_psyncDisposed) return;
+        Logger.LogDebug("Running the reapply queued for {pair} (by user: {user})", Pair.PairUIDName, byUser);
+        // the finished application may have taken the user flags (debounce bypass, full emote restart); set them again
+        if (byUser) ForkBypassDebounceOnce();
+        Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: true));
     }
 
     public Dictionary<PlayerChanges, bool> GetPairPlayerChanges()
@@ -718,7 +753,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         if (moddedPaths == null)
         {
             SetPairCharacterData(characterData);
-            ForkSetApplied(dataApplication.CharacterData);
+            ForkSetApplied(dataApplication.CharacterData, dataApplication.ReceivedData);
             _currentVersion = _pendingVersion;
             LastDataApplicationTime = DateTimeOffset.UtcNow;
             Mediator.Publish(new EventMessage(new DataApplicationEvent(applicationBase, DataApplicationStatus.Completed,
@@ -769,7 +804,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             PSyncReceivedScdPaths = data == null ? null : new HashSet<string>(data.FileReplacements.Values.SelectMany(l => l).SelectMany(r => r.GamePaths)
                 .Where(p => p.EndsWith(".scd", StringComparison.OrdinalIgnoreCase)), StringComparer.OrdinalIgnoreCase);
             _pendingData = null;
-            if (data == null) { ForkSetApplied(null); Pair.SoundLastSustained = null; } // 1.15.6.207: data reset clears the restore sound
+            if (data == null) { ForkSetApplied(null, null); Pair.SoundLastSustained = null; } // 1.15.6.207: data reset clears the restore sound
             PSyncCachedDataChanged();
         }
     }
@@ -1455,7 +1490,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         OnForkDataApplied(applicationId, charaData, updatedData);
 
         SetPairCharacterData(dataApplication.ReceivedData ?? charaData);
-        ForkSetApplied(charaData);
+        ForkSetApplied(charaData, dataApplication.ReceivedData);
         _currentVersion = _pendingVersion;
         LastDataApplicationTime = DateTimeOffset.UtcNow;
     }

@@ -13,6 +13,37 @@ public static class TextureCapTiers
     /// <summary>1.15.6.416: longest side after the optional 4K clamp. Distinct from the tier sizes, so cache keys cannot collide.</summary>
     public const int Clamp4KPx = 4096;
 
+    /// <summary>1.15.6.421: the sizes "Clamp max texture size to" offers (1k, 2k, 4k). 4k is the default and the 416-420 behaviour.</summary>
+    public static readonly int[] ClampSizes = [1024, 2048, 4096];
+
+    /// <summary>1.15.6.421: a saved clamp size made valid: one of <see cref="ClampSizes"/> (the largest not above it, at least 1024; 0 or less = 4096).</summary>
+    public static int NormalizeClampPx(int px)
+    {
+        if (px <= 0) return Clamp4KPx;
+        var snapped = ClampSizes[0];
+        foreach (var s in ClampSizes)
+        {
+            if (s <= px) snapped = s;
+        }
+        return snapped;
+    }
+
+    /// <summary>1.15.6.421: "1k", "2k" or "4k" for a clamp size.</summary>
+    public static string ClampLabel(int px) => $"{NormalizeClampPx(px) / 1024}k";
+
+    /// <summary>
+    /// 1.15.6.421: a shrink size is greyed out in settings when the clamp is on and below 4k and the size is at or above the
+    /// clamp (a 2k clamp greys out 2048), because the clamp already keeps every texture at or under that size.
+    /// </summary>
+    public static bool TierCoveredByClamp(int tierPx, bool clampOn, int clampPx)
+    {
+        var c = NormalizeClampPx(clampPx);
+        return clampOn && c < Clamp4KPx && tierPx >= c;
+    }
+
+    /// <summary>1.15.6.421: a saved eye max made valid (0 or less = not set, else 256..4096).</summary>
+    public static int NormalizeEyeMaxPx(int px) => px <= 0 ? 0 : Math.Clamp(px, Sizes[0], Clamp4KPx);
+
     public const float MinCm = 0.1f;
     public const float MaxCm = 500f;
 
@@ -44,21 +75,112 @@ public static class TextureCapTiers
     /// 1.15.6.416: combine a tier cap with the optional 4K clamp. The clamp applies even when no tier matches (tierCap is 0).
     /// A smaller (tighter) tier still wins. 0 = no cap.
     /// </summary>
-    public static int ApplyClamp4K(int tierCap, bool clamp4K)
+    public static int ApplyClamp4K(int tierCap, bool clamp4K) => ApplyClamp(tierCap, clamp4K, Clamp4KPx);
+
+    /// <summary>
+    /// 1.15.6.421: combine a cap with the clamp at its chosen size (1k/2k/4k). The clamp applies even when no tier matches
+    /// (cap 0). A smaller (tighter) cap still wins, so an eye max under the clamp is kept and an eye max over it is cut to it.
+    /// </summary>
+    public static int ApplyClamp(int cap, bool clampOn, int clampPx)
     {
-        if (!clamp4K) return tierCap;
-        return tierCap <= 0 ? Clamp4KPx : Math.Min(tierCap, Clamp4KPx);
+        if (!clampOn) return cap;
+        var c = NormalizeClampPx(clampPx);
+        return cap <= 0 ? c : Math.Min(cap, c);
+    }
+
+    /// <summary>
+    /// 1.15.6.421: true when the clamp decided this cap (no tighter tier or eye max), so the copy is stored under the clamp's
+    /// own cache key. A 4k clamp keeps the plain HASH_4096 key it has used since 416.
+    /// </summary>
+    public static bool IsClampCap(int capBeforeClamp, int finalCap, bool clampOn, int clampPx)
+        => clampOn && finalCap > 0 && finalCap == NormalizeClampPx(clampPx) && (capBeforeClamp <= 0 || capBeforeClamp > finalCap);
+
+    /// <summary>
+    /// 1.15.6.421 (419 audit L-1): the pair must be reapplied when the caps a finished job wants differ from the caps its last
+    /// apply used (only caps above 0 count), or when new copies were made. Comparing with what was applied, not with the
+    /// previous job, means a settings change that cleared the snapshot still gets its second apply when every copy was cached.
+    /// </summary>
+    public static bool NeedsReapply(IReadOnlyDictionary<string, (int Cap, bool Eye, bool Clamp)>? applied,
+        IReadOnlyDictionary<string, (int Cap, bool Eye, bool Clamp)> wanted, int made)
+    {
+        if (made > 0) return true;
+        static IEnumerable<KeyValuePair<string, (int Cap, bool Eye, bool Clamp)>> Live(IReadOnlyDictionary<string, (int Cap, bool Eye, bool Clamp)>? d)
+            => d == null ? [] : d.Where(kv => kv.Value.Cap > 0);
+        var a = Live(applied).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+        var w = Live(wanted).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+        if (a.Count != w.Count) return true;
+        foreach (var (k, v) in w)
+        {
+            if (!a.TryGetValue(k, out var old) || old != v) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 1.15.6.421 (419 audit I-1, the 416 I-1 hazard): the clamp-only decision for one texture file, kept pure so it is tested.
+    /// Protected maps (index/ID, VFX/UI, shared) are never capped; a file whose header can't be read or that is already within
+    /// the clamp is left alone.
+    /// </summary>
+    public static (int Cap, string Reason) ClampOnlyDecision(bool anyPathProtected, bool headerRead, int width, int height, int clampPx)
+    {
+        var c = NormalizeClampPx(clampPx);
+        if (anyPathProtected) return (0, "index/ID, VFX/UI or shared texture");
+        if (!headerRead || !NeedsReduction(width, height, c)) return (0, $"already within {ClampLabel(c).ToUpperInvariant()}");
+        return (c, ClampReason(c));
+    }
+
+    /// <summary>"clamped to 4K" / "clamped to 2K" / "clamped to 1K".</summary>
+    public static string ClampReason(int clampPx) => $"clamped to {ClampLabel(clampPx).ToUpperInvariant()}";
+
+    /// <summary>Index/ID maps, VFX/UI, shared common textures and dummies are never resized. (Moved here in 1.15.6.421 so it is tested.)</summary>
+    public static bool IsProtected(string texGamePath)
+    {
+        var p = texGamePath.Replace('\\', '/').ToLowerInvariant();
+        if (p.StartsWith("vfx/", StringComparison.Ordinal) || p.StartsWith("ui/", StringComparison.Ordinal)
+            || p.StartsWith("bg/", StringComparison.Ordinal) || p.StartsWith("bgcommon/", StringComparison.Ordinal)
+            || p.Contains("/vfx/", StringComparison.Ordinal) || p.StartsWith("chara/common/texture/", StringComparison.Ordinal))
+            return true;
+        var name = Path.GetFileNameWithoutExtension(p);
+        return name.EndsWith("_id", StringComparison.Ordinal) || name.Contains("_id_", StringComparison.Ordinal)
+            || name.Contains("index", StringComparison.Ordinal) || name.Contains("dummy", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 1.15.6.421 (419 audit L-3): which smaller copies to delete at startup. Leftover temp files go first, then copies not
+    /// written for <paramref name="maxAge"/>, then the oldest until the folder is under <paramref name="maxBytes"/>. Copies are
+    /// made again when needed.
+    /// </summary>
+    public static List<string> PickEvictions(IEnumerable<(string Path, long Bytes, DateTime WriteUtc)> files, DateTime nowUtc, long maxBytes, TimeSpan maxAge)
+    {
+        var list = files.ToList();
+        var remove = new List<string>();
+        var keep = new List<(string Path, long Bytes, DateTime WriteUtc)>();
+        foreach (var f in list)
+        {
+            var tmp = f.Path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+            if (tmp ? nowUtc - f.WriteUtc > TimeSpan.FromHours(1) : nowUtc - f.WriteUtc > maxAge) remove.Add(f.Path);
+            else if (!tmp) keep.Add(f);
+        }
+        var total = keep.Sum(f => f.Bytes);
+        foreach (var f in keep.OrderBy(f => f.WriteUtc).ThenBy(f => f.Path, StringComparer.Ordinal))
+        {
+            if (total <= maxBytes) break;
+            remove.Add(f.Path);
+            total -= f.Bytes;
+        }
+        return remove;
     }
 
     /// <summary>
     /// 1.15.6.419: the eye setting is a maximum, not a floor. Eyes ignore the size tiers. When the size cap is on, their cap
-    /// is exactly <paramref name="eyeMaxPx"/> (at most 4096, so the 4K clamp is already satisfied). When the size cap is off,
+    /// is exactly <paramref name="eyeMaxPx"/> (256..4096; 1.15.6.421: a smaller clamp then cuts it further, see <see cref="ApplyClamp"/>). When the size cap is off,
     /// this returns the incoming cap (usually 0) so only the 4K clamp may still apply.
     /// </summary>
     public static int ApplyEyeMax(int tierCap, bool isEye, bool sizeCapEnabled, int eyeMaxPx)
     {
         if (!isEye || !sizeCapEnabled) return tierCap;
-        return eyeMaxPx > 0 ? eyeMaxPx : tierCap;
+        var eye = NormalizeEyeMaxPx(eyeMaxPx);
+        return eye > 0 ? eye : tierCap;
     }
 
     /// <summary>A texture is only reduced when its longest side is above the cap (never enlarged).</summary>

@@ -712,7 +712,7 @@ public class EditProfileUi : WindowMediatorSubscriberBase
 
     private static byte[] RescaleProfilePic(byte[] pngBytes, float aspectWidth, float aspectHeight, int maxOutWidth, int maxOutHeight)
     {
-        using var image = Image.Load<Rgba32>(pngBytes);
+        using var image = Image.Load<Rgba32>(ImageTools.PngJpegOnly, pngBytes); // 1.15.6.421 (420 audit F-1): PNG/JPEG only
 
         var targetAspect = aspectWidth / aspectHeight;
         var sourceWidth = image.Width;

@@ -21,6 +21,21 @@ internal static class SoundOnlyRefreshRule
     public readonly record struct PromoteDecision(bool Promote, string Reason);
 
     /// <summary>
+    /// 1.15.6.422 (421 audit F-1): the diff baseline. The cache keeps the unfiltered received data, so the applied (filtered) file
+    /// list may stand in for it only when the cached data is the same received data that was applied. Compare the cached hash
+    /// with the received hash stored at apply time, never with the hash of the filtered copy (that never matches for muted,
+    /// filtered or stripped pairs, and turned every DJ track change of a muted pair into a full redraw).
+    /// </summary>
+    public static T? AppliedBaseline<T>(T? cached, string? cachedHash, T? applied, string? appliedReceivedHash, Func<T, T, T> withAppliedFiles)
+        where T : class
+    {
+        if (cached == null || applied == null || string.IsNullOrEmpty(appliedReceivedHash)
+            || !string.Equals(cachedHash, appliedReceivedHash, StringComparison.Ordinal))
+            return cached;
+        return withAppliedFiles(cached, applied);
+    }
+
+    /// <summary>
     /// Keep the sound-only path only with a looping emote to restart and a manipulation string to re-send.
     /// Anything else becomes a ForcedRedraw (the Normal-mode fallback is unchanged).
     /// </summary>
@@ -71,6 +86,43 @@ internal static class SoundOnlyRefreshRule
         }
         return result;
     }
+
+    /// <summary>
+    /// 1.15.6.421 (mute fix): a net sound removal is never a sound-only refresh. When .scd game paths disappear and the pair ends
+    /// up with fewer of them (muting strips every sound, so 59 transients become 52), the sounds already playing must be stopped
+    /// by a redraw; restarting the emote would keep the old sound handles. A DJ track change replaces files at the same paths
+    /// (or swaps one path for another) and stays sound-only.
+    /// </summary>
+    public static bool IsNetSoundRemoval(IEnumerable<IEnumerable<string>?>? oldGamePaths, IEnumerable<IEnumerable<string>?>? newGamePaths)
+    {
+        static HashSet<string> Scd(IEnumerable<IEnumerable<string>?>? entries)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (entries == null) return set;
+            foreach (var paths in entries)
+            {
+                if (paths == null) continue;
+                foreach (var p in paths)
+                {
+                    if (!string.IsNullOrEmpty(p) && p.EndsWith(".scd", StringComparison.OrdinalIgnoreCase)) set.Add(p);
+                }
+            }
+            return set;
+        }
+
+        var oldSet = Scd(oldGamePaths);
+        var newSet = Scd(newGamePaths);
+        return newSet.Count < oldSet.Count && oldSet.Any(p => !newSet.Contains(p));
+    }
+
+    /// <summary>
+    /// 1.15.6.421 (mute fix): a filter change (mute/unmute, sound/animation/VFX permission or filter option) since the last apply.
+    /// Decided by the filter signature alone. The 1204 rule also required the filtered copy's data hash to equal the applied
+    /// one, but stripping files from the copy changes its hash, so a mute was never seen as a filter change and its redraw was
+    /// skipped (music kept playing). Nothing applied yet (no signature) is not a change.
+    /// </summary>
+    public static bool FilterChanged(bool hasBaseline, string? appliedSignature, string currentSignature)
+        => hasBaseline && appliedSignature != null && !string.Equals(currentSignature, appliedSignature, StringComparison.Ordinal);
 
     /// <summary>True when a resolved file is the expected new file (cache files are named after their hash).</summary>
     public static bool IsExpectedFile(string? filePath, string? expectedHash)

@@ -356,3 +356,7 @@ docs/.sass-cache
 docs/.jekyll-cache
 docs/.jekyll-metadata
 docs/vendor
+
+# Six Labors license files are injected at build time, never committed
+sixlabors.lic
+*.lic

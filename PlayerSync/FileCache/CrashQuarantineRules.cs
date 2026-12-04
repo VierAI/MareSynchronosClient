@@ -80,7 +80,9 @@ internal static class CrashBlame
     private static readonly Regex ManagedAt = new(@"^   at\s+(?<f>[^\s(]+)", RegexOptions.CultureInvariant);
     private static readonly Regex CallStackFrame = new(@"^\s*\[\d+\]\s+(?<f>[^\s(]+)", RegexOptions.CultureInvariant);
     // 1.15.6.419 (417 audit L-1): allow an optional argument list, and require a dot so a native symbol like (RaiseException) is not a managed frame.
-    private static readonly Regex CallStackManaged = new(@"^\s*\[\d+\]\s+.*\((?<m>[A-Za-z_][A-Za-z0-9_.]*\.[A-Za-z0-9_.]*)(\(.*\))?\)\s*$", RegexOptions.CultureInvariant);
+    // 1.15.6.421 (419 audit L-2): also allow compiler-generated names (lambdas, async state machines, nested and generic types):
+    // < > + ` [ ] as in MareSynchronos.X+<>c.<Tick>b__3_0 or MareSynchronos.X.<Run>d__5.MoveNext.
+    private static readonly Regex CallStackManaged = new(@"^\s*\[\d+\]\s+.*\((?<m>[A-Za-z_<][A-Za-z0-9_.<>+`\[\]]*\.[A-Za-z0-9_.<>+`\[\]]*)(\(.*\))?\)\s*$", RegexOptions.CultureInvariant);
 
     /// <summary>
     /// Reads the managed frames of a crash log ("Stack:" lines, else the "Call Stack" block). Only the crashing thread is

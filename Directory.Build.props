@@ -3,6 +3,12 @@
     <RepositoryUrl>https://github.com/VierAI/MareSynchronosClient</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
   </PropertyGroup>
+  <!-- Six Labors build-time license (ImageSharp 3.2+). The key is read from the environment only (SIXLABORS_LICENSE_KEY,
+       the complete issued license string) and is never committed or shipped. A Release build without it fails with
+       "No Six Labors license found". -->
+  <PropertyGroup Condition="'$(SixLaborsLicenseKey)' == '' And '$(SIXLABORS_LICENSE_KEY)' != ''">
+    <SixLaborsLicenseKey>$(SIXLABORS_LICENSE_KEY)</SixLaborsLicenseKey>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(CI)' == 'true'">
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
   </PropertyGroup>

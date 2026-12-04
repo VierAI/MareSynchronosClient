@@ -51,6 +51,12 @@ Everything in this section is VierAI's fork work, not part of the official Playe
 
 **1.15.6.420**: build tooling only, no change to how the plugin behaves (it plays exactly like 1.15.6.419). The public source tree builds cleanly with CI=true, and the internal-only leak-check scripts are kept out of it again.
 
+**1.15.6.421**: Texture Cap: the clamp is now "Clamp max texture size to" with a 1k, 2k or 4k dropdown, indented under the size cap. Existing settings keep the clamp on at 4k. With a clamp below 4k, the shrink sizes at or above it are greyed out (a 2k clamp greys out 2048) and eye textures are kept at or under the clamp too. The eye dropdown now shows the size with px inside the dropdown (256px, 512px, ...) followed by "max for eye textures". Muting a player now stops their music again when "skip the redraw for sound-only changes" is on (the mute was treated as a sound-only change, so nothing was reloaded). Also: a texture cap change now takes effect for players whose smaller copies were already on disk; smaller copies older than 30 days, or beyond 4 GB, are deleted at startup and made again when needed, and making a copy reads only the part of the file it keeps; crash protection recognises more of its own code in crash logs (lambda and async frames); profile pictures are decoded only as PNG or JPEG, one frame and without metadata, which keeps known image-library issues (TIFF and color-profile parsing) out of reach; a hand-edited eye size in the settings file is kept between 256 and 4096 px.
+
+**1.15.6.422**: The image library (ImageSharp) is updated to 3.2.1, which fixes its known security issues. Profile pictures are still decoded only as PNG or JPEG, one frame and without metadata. A muted DJ no longer gets a full reload on every track change when "skip the redraw for sound-only changes" is on.
+
+**1.15.6.423**: Unmuting a player right after muting them brings their sound back again. Before, an unmute that arrived while the mute was still reloading the character was dropped; it now waits for that reload and then runs once, using whatever mute setting is current by then.
+
 ### Features
 
 - **VierAI settings page** *(in testing)* [1.15.6.302]: every VierAI setting now lives on one "VierAI" page in Settings, with tabs for Noises, Animations, Downloads, Pairs & Files, Texture Cap, Memory and Diagnostics. Nothing was reset: your saved settings carry over. The Noises window gear opens the Noises tab.

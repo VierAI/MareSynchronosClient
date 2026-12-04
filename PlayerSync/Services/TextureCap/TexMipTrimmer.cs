@@ -72,10 +72,11 @@ public static class TexMipTrimmer
         before = default;
         newWidth = newHeight = 0;
         reason = string.Empty;
-        byte[] data;
+        // 1.15.6.421 (419 audit L-3): read the 80-byte header first and then only the mips that are kept, instead of the whole file.
+        FileStream fs;
         try
         {
-            data = File.ReadAllBytes(source);
+            fs = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         }
         catch (Exception ex)
         {
@@ -83,61 +84,83 @@ public static class TexMipTrimmer
             return false;
         }
 
-        if (data.Length < HeaderSize) { reason = "too small"; return false; }
-        before = Parse(data);
-        var info = before;
-        if ((info.Attribute & TextureTypeMask) != TextureType2D || info.Depth > 1 || info.ArraySize > 1) { reason = "not a plain 2D texture"; return false; }
-        if (Math.Max(info.Width, info.Height) <= cap) { reason = "already within cap"; return false; }
-        if (MipSize(info.Format, info.Width, info.Height) < 0) { reason = $"unsupported format 0x{info.Format:X}"; return false; }
-        var mipCount = Math.Min(info.MipCount, 13);
-
-        var skip = 0;
-        while (Math.Max(Math.Max(1, info.Width >> skip), Math.Max(1, info.Height >> skip)) > cap) skip++;
-        if (skip >= mipCount) { reason = "not enough mip levels"; return false; }
-
-        // Check the stored mip offsets match the expected layout before trusting them.
-        var offsets = new uint[13];
-        for (var i = 0; i < 13; i++) offsets[i] = BitConverter.ToUInt32(data, 28 + i * 4);
-        long expected = offsets[0];
-        if (expected < HeaderSize) { reason = "bad first mip offset"; return false; }
-        var sizes = new long[mipCount];
-        for (var i = 0; i < mipCount; i++)
+        byte[] output;
+        using (fs)
         {
-            if (offsets[i] != expected) { reason = "unexpected mip layout"; return false; }
-            sizes[i] = MipSize(info.Format, info.Width >> i, info.Height >> i);
-            expected += sizes[i];
-        }
-        if (expected > data.Length) { reason = "file shorter than its mips"; return false; }
-
-        var newMipCount = mipCount - skip;
-        newWidth = Math.Max(1, info.Width >> skip);
-        newHeight = Math.Max(1, info.Height >> skip);
-        long payload = 0;
-        for (var i = skip; i < mipCount; i++) payload += sizes[i];
-
-        var output = new byte[HeaderSize + payload];
-        Buffer.BlockCopy(data, 0, output, 0, HeaderSize);
-        BitConverter.TryWriteBytes(output.AsSpan(8), (ushort)newWidth);
-        BitConverter.TryWriteBytes(output.AsSpan(10), (ushort)newHeight);
-        output[14] = (byte)((data[14] & 0x80) | newMipCount);
-        for (var j = 0; j < 3; j++)
-        {
-            var lod = (long)BitConverter.ToUInt32(data, 16 + j * 4) - skip;
-            lod = Math.Clamp(lod, 0, newMipCount - 1);
-            BitConverter.TryWriteBytes(output.AsSpan(16 + j * 4), (uint)lod);
-        }
-        long offset = HeaderSize;
-        for (var i = 0; i < 13; i++)
-        {
-            uint value = 0;
-            if (i < newMipCount)
+            var data = new byte[HeaderSize];
+            try
             {
-                value = (uint)offset;
-                offset += sizes[skip + i];
+                if (fs.Length < HeaderSize || !ReadExactly(fs, data, 0, HeaderSize)) { reason = "too small"; return false; }
             }
-            BitConverter.TryWriteBytes(output.AsSpan(28 + i * 4), value);
+            catch (Exception ex)
+            {
+                reason = "read failed: " + ex.Message;
+                return false;
+            }
+            before = Parse(data);
+            var info = before;
+            if ((info.Attribute & TextureTypeMask) != TextureType2D || info.Depth > 1 || info.ArraySize > 1) { reason = "not a plain 2D texture"; return false; }
+            if (Math.Max(info.Width, info.Height) <= cap) { reason = "already within cap"; return false; }
+            if (MipSize(info.Format, info.Width, info.Height) < 0) { reason = $"unsupported format 0x{info.Format:X}"; return false; }
+            var mipCount = Math.Min(info.MipCount, 13);
+
+            var skip = 0;
+            while (Math.Max(Math.Max(1, info.Width >> skip), Math.Max(1, info.Height >> skip)) > cap) skip++;
+            if (skip >= mipCount) { reason = "not enough mip levels"; return false; }
+
+            // Check the stored mip offsets match the expected layout before trusting them.
+            var offsets = new uint[13];
+            for (var i = 0; i < 13; i++) offsets[i] = BitConverter.ToUInt32(data, 28 + i * 4);
+            long expected = offsets[0];
+            if (expected < HeaderSize) { reason = "bad first mip offset"; return false; }
+            var sizes = new long[mipCount];
+            for (var i = 0; i < mipCount; i++)
+            {
+                if (offsets[i] != expected) { reason = "unexpected mip layout"; return false; }
+                sizes[i] = MipSize(info.Format, info.Width >> i, info.Height >> i);
+                expected += sizes[i];
+            }
+            if (expected > fs.Length) { reason = "file shorter than its mips"; return false; }
+
+            var newMipCount = mipCount - skip;
+            newWidth = Math.Max(1, info.Width >> skip);
+            newHeight = Math.Max(1, info.Height >> skip);
+            long payload = 0;
+            for (var i = skip; i < mipCount; i++) payload += sizes[i];
+
+            output = new byte[HeaderSize + payload];
+            Buffer.BlockCopy(data, 0, output, 0, HeaderSize);
+            BitConverter.TryWriteBytes(output.AsSpan(8), (ushort)newWidth);
+            BitConverter.TryWriteBytes(output.AsSpan(10), (ushort)newHeight);
+            output[14] = (byte)((data[14] & 0x80) | newMipCount);
+            for (var j = 0; j < 3; j++)
+            {
+                var lod = (long)BitConverter.ToUInt32(data, 16 + j * 4) - skip;
+                lod = Math.Clamp(lod, 0, newMipCount - 1);
+                BitConverter.TryWriteBytes(output.AsSpan(16 + j * 4), (uint)lod);
+            }
+            long offset = HeaderSize;
+            for (var i = 0; i < 13; i++)
+            {
+                uint value = 0;
+                if (i < newMipCount)
+                {
+                    value = (uint)offset;
+                    offset += sizes[skip + i];
+                }
+                BitConverter.TryWriteBytes(output.AsSpan(28 + i * 4), value);
+            }
+            try
+            {
+                fs.Seek(offsets[skip], SeekOrigin.Begin);
+                if (!ReadExactly(fs, output, HeaderSize, (int)payload)) { reason = "file shorter than its mips"; return false; }
+            }
+            catch (Exception ex)
+            {
+                reason = "read failed: " + ex.Message;
+                return false;
+            }
         }
-        Buffer.BlockCopy(data, (int)offsets[skip], output, HeaderSize, (int)payload);
 
         // 1.15.6.418 (416 audit I-3): a unique temp name so two jobs for the same copy cannot share one, and a failed move never leaves it behind.
         string? temp = null;
@@ -162,6 +185,18 @@ public static class TexMipTrimmer
             }
         }
 
+        return true;
+    }
+
+    private static bool ReadExactly(Stream s, byte[] buffer, int offset, int count)
+    {
+        while (count > 0)
+        {
+            var n = s.Read(buffer, offset, count);
+            if (n <= 0) return false;
+            offset += n;
+            count -= n;
+        }
         return true;
     }
 }

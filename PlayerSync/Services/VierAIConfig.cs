@@ -140,6 +140,12 @@ public class VierAIConfig
     /// box can be turned off. A config from an older build has no field, so this default applies on first load of 416.
     /// </summary>
     public bool TextureCapClamp4K { get; set; } = true;
+    /// <summary>
+    /// 1.15.6.421: the size the clamp above uses: 1024, 2048 or 4096 ("Clamp max texture size to 1k/2k/4k"). The on/off switch
+    /// is still <see cref="TextureCapClamp4K"/> (name kept so 416-420 settings carry over). A config from before 421 has no
+    /// field, so existing users keep the clamp on at 4k. Other values are snapped when used (TextureCapTiers.NormalizeClampPx).
+    /// </summary>
+    public int TextureCapClampPx { get; set; } = 4096;
 
     // 1.15.5.1217: memory/VRAM budget (off by default = unchanged behaviour), blocklist, missing-file auto retry.
     public bool MemoryBudgetEnabled { get; set; } = false;
@@ -609,6 +615,7 @@ public static class VierAIConfigStore
         Try(nameof(VierAIConfig.SkipRedrawOnSoundOnlyChanges), el => target.SkipRedrawOnSoundOnlyChanges = el.GetBoolean());
         Try(nameof(VierAIConfig.TextureCapEnabled), el => target.TextureCapEnabled = el.GetBoolean());
         Try(nameof(VierAIConfig.TextureCapClamp4K), el => target.TextureCapClamp4K = el.GetBoolean()); // 1.15.6.416: missing = default on
+        Try(nameof(VierAIConfig.TextureCapClampPx), el => target.TextureCapClampPx = el.GetInt32()); // 1.15.6.421: missing = 4096 (snapped to 1k/2k/4k when used)
         Try(nameof(VierAIConfig.TextureCapTinyMaxCm), el => target.TextureCapTinyMaxCm = el.GetSingle());
         Try(nameof(VierAIConfig.TextureCapTinyPx), el => target.TextureCapTinyPx = el.GetInt32());
         Try(nameof(VierAIConfig.TextureCapSmallMaxCm), el => target.TextureCapSmallMaxCm = el.GetSingle());

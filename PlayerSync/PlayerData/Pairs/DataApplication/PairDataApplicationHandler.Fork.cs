@@ -124,12 +124,17 @@ public sealed partial class PairDataApplicationHandler
     // Reapply Last Data clicked: the next sound restart is a full stop and replay (not just a replay of the running emote).
     private int _forkUserReapplyPending;
 
-    private void ForkSetApplied(CharacterData? applied)
+    // 1.15.6.422 (421 audit F-1): hash of the received (unfiltered) data that was applied, for ForkAppliedBaseline.
+    private string? _forkAppliedReceivedHash;
+
+    private void ForkSetApplied(CharacterData? applied, CharacterData? received)
     {
         var copy = applied?.DeepClone();
+        var receivedHash = applied == null ? null : (received ?? applied).DataHash.Value;
         lock (_forkDebounceLock)
         {
             _forkAppliedData = copy;
+            _forkAppliedReceivedHash = receivedHash;
             _forkAppliedSig = applied == null ? null : _forkValidateSig;
             _psyncStripSigApplied = applied == null ? null : _psyncStripSigPending; // 1.15.6.217
         }
@@ -139,10 +144,13 @@ public sealed partial class PairDataApplicationHandler
     private CharacterData? ForkAppliedBaseline(CharacterData? cached)
     {
         CharacterData? applied;
-        lock (_forkDebounceLock) applied = _forkAppliedData;
-        if (cached == null || applied == null || !string.Equals(cached.DataHash.Value, applied.DataHash.Value, StringComparison.Ordinal)) return cached;
-        cached.FileReplacements = applied.DeepClone().FileReplacements;
-        return cached;
+        string? appliedReceivedHash;
+        lock (_forkDebounceLock) { applied = _forkAppliedData; appliedReceivedHash = _forkAppliedReceivedHash; }
+        return SoundOnlyRefreshRule.AppliedBaseline(cached, cached?.DataHash.Value, applied, appliedReceivedHash, static (c, a) =>
+        {
+            c.FileReplacements = a.DeepClone().FileReplacements;
+            return c;
+        });
     }
 
     // 1.15.5.1204: mute/unmute detection is by the filter settings (permissions + filter options) the data was applied with,
@@ -191,7 +199,7 @@ public sealed partial class PairDataApplicationHandler
         lock (_forkDebounceLock) return _psyncStripSigPending;
     }
 
-    /// <summary>Same data hash, but applied under different filter settings (mute/unmute and similar): must re-apply.</summary>
+    /// <summary>Applied under different filter settings (mute/unmute and similar): must re-apply with a redraw.</summary>
     private bool ForkFilterChanged(CharacterData filtered, CharacterData? baseline)
     {
         var sig = ForkFilterSignature();
@@ -201,9 +209,9 @@ public sealed partial class PairDataApplicationHandler
             _forkValidateSig = sig;
             appliedSig = _forkAppliedSig;
         }
-        var changed = baseline != null && appliedSig != null
-            && string.Equals(filtered.DataHash.Value, baseline.DataHash.Value, StringComparison.Ordinal)
-            && !string.Equals(sig, appliedSig, StringComparison.Ordinal);
+        // 1.15.6.421 (mute fix): by the filter signature alone. The filtered copy's hash never equals the baseline once files
+        // were stripped from it, so the old hash test hid every mute and the ForcedRedraw below it never ran.
+        var changed = SoundOnlyRefreshRule.FilterChanged(baseline != null, appliedSig, sig);
         // An unmute restore: the next finished apply may mark the player noisy again (only if they were noisy when muted).
         Interlocked.Exchange(ref _forkSoundRestorePending, changed && SoundActivity.ContainsSound(filtered) ? 1 : 0);
         return changed;

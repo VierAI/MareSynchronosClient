@@ -169,6 +169,14 @@ public static partial class VariousExtensions
                             // transients differ (setting, on by default in internal builds). Face/hair/tail or
                             // any non-sound transient (VFX, animation, etc.) still redraws.
                             soundOnlyTransients = IsSoundOnlyReplacementDiff(existingTransients, newTransients, comparer);
+                            // 1.15.6.421 (mute fix): sounds taken away (mute) must stop now, so a net .scd removal always redraws.
+                            if (soundOnlyTransients && SoundOnlyRefreshRule.IsNetSoundRemoval(existingTransients.Select(r => (IEnumerable<string>?)r.GamePaths),
+                                    newTransients.Select(r => (IEnumerable<string>?)r.GamePaths)))
+                            {
+                                soundOnlyTransients = false;
+                                logger.LogDebug("[BASE-{appbase}] Sounds removed (net) for {object}/{kind}; not a sound-only change, redrawing",
+                                        applicationBase, cachedPlayer, objectKind);
+                            }
                             var skipSoundOnly = differentFace != true && differentHair != true && differentTail != true
                                 && differentTransients == true
                                 && VierAIConfigStore.Current.SkipRedrawOnSoundOnlyChanges

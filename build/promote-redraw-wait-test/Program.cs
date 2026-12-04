@@ -411,7 +411,7 @@ void Expect(bool condition, string name)
         var file = new byte[5560];
         header.CopyTo(file, 0);
         var whole = Path.Combine(dir, "de676922.atex"); File.WriteAllBytes(whole, file);
-        var cutPath = Path.Combine(dir, "de676922-cut"); File.WriteAllBytes(cutPath, file.AsSpan(0, 5100).ToArray());
+        var cutPath = Path.Combine(dir, "de676922_cut"); File.WriteAllBytes(cutPath, file.AsSpan(0, 5100).ToArray());
         Expect(!CacheTruncationCheck.LooksTruncated(whole), "the de676922 file is not flagged");
         Expect(!CacheTruncationCheck.LooksTruncatedMemoized(whole), "and not flagged by the memoized check");
         Expect(CacheTruncationCheck.LooksTruncated(cutPath), "the same texture cut at 5100 bytes is flagged");
@@ -1282,19 +1282,20 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     if (ui != null)
     {
         var t = File.ReadAllText(ui);
-        Expect(t.Contains("ImGui.Checkbox(\"Clamp >4k to 4k\", ref clamp4k)"), "the settings checkbox uses the agreed label");
-        Expect(t.Contains("_uiShared.DrawHelpText(\"Textures larger than 4096 px on either side are downscaled to 4096 to save VRAM"), "an (i) help icon next to the checkbox explains the clamp (same DrawHelpText as the other settings)");
+        // 1.15.6.421: the label is "Clamp max texture size to" + a 1k/2k/4k dropdown (see the 421 block)
+        Expect(t.Contains("ImGui.Checkbox(\"Clamp max texture size to##texcapClamp\", ref clampOn)"), "the settings checkbox uses the agreed label (421)");
+        Expect(t.Contains("_uiShared.DrawHelpText(\"Other players' textures larger than this size (1k = 1024, 2k = 2048, 4k = 4096 px) on either side are downscaled to it to save VRAM"), "an (i) help icon next to the clamp explains it (same DrawHelpText as the other settings)");
         var enable = t.IndexOf("ImGui.Checkbox(\"Enable texture size cap\"", StringComparison.Ordinal);
-        var clamp = t.IndexOf("ImGui.Checkbox(\"Clamp >4k to 4k\"", StringComparison.Ordinal);
-        var help = t.IndexOf("_uiShared.DrawHelpText(\"Textures larger than 4096 px", StringComparison.Ordinal);
+        var clamp = t.IndexOf("ImGui.Checkbox(\"Clamp max texture size to##texcapClamp\"", StringComparison.Ordinal);
+        var help = t.IndexOf("_uiShared.DrawHelpText(\"Other players' textures larger than this size", StringComparison.Ordinal);
         var disabled = t.IndexOf("using (ImRaii.Disabled(!cfg.TextureCapEnabled))", StringComparison.Ordinal);
         Expect(enable > 0 && clamp > enable && help > clamp && disabled > help, "the 4K checkbox and its help icon are not greyed out when the size cap is off");
         Expect(t.Contains("ImGui.Combo(\"##texcapEyeFloor\", ref eye, CapLabels, CapLabels.Length)")
-            && t.Contains("ImGui.TextUnformatted(\"px max for eye textures\")")
+            && t.Contains("ImGui.TextUnformatted(\"max for eye textures\")")
             && t.Contains("_uiShared.DrawHelpText(\"Other players' eye textures larger than this size on their longest side are reduced to it")
             && !t.Contains("Minimum size for eye textures")
             && t.Contains("private static readonly int[] CapSizes = [256, 512, 1024, 2048];"),
-            "eye control is a px dropdown plus 'px max for eye textures' with an (i) that describes a real maximum");
+            "eye control is a px dropdown (256px...) plus 'max for eye textures' with an (i) that describes a real maximum");
     }
     if (service != null)
     {
@@ -1306,15 +1307,15 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     if (classifier != null)
     {
         var t = File.ReadAllText(classifier);
-        Expect(t.Contains("TextureCapTiers.ApplyClamp4K(cap, cfg.TextureCapClamp4K)"), "classification uses the tested combine rule (tiers win when lower)");
+        Expect(t.Contains("TextureCapTiers.ApplyClamp(cap, clampOn, clampPx)"), "classification uses the tested combine rule (tiers win when lower; 421 clamp size)");
         Expect(t.Contains("var cap = cfg.TextureCapEnabled ? CapFor(largest, cfg) : 0;"), "tiers are not applied when the size cap is off");
-        Expect(t.Contains("clamped to 4K") && t.Contains("if (cfg.TextureCapClamp4K)"), "unattached received textures are still clamped; protected maps are not");
+        Expect(t.Contains("TextureCapTiers.ClampReason(clampPx), Clamp: true)") && t.Contains("if (clampOn)"), "unattached received textures are still clamped; protected maps are not");
     }
     if (cache != null)
     {
         var t = File.ReadAllText(cache);
-        Expect(t.Contains("eye ? $\"{hash.ToUpperInvariant()}_eye{cap}\" : $\"{hash.ToUpperInvariant()}_{cap}\"")
-            && t.Contains("public static string Key(string hash, int cap, bool eye = false)"),
+        Expect(t.Contains("eye ? $\"{hash.ToUpperInvariant()}_eye{cap}\"") && t.Contains(": $\"{hash.ToUpperInvariant()}_{cap}\";")
+            && t.Contains("public static string Key(string hash, int cap, bool eye = false, bool clamp = false)"),
             "cache keys include the cap, and eye-capped copies use HASH_eyeN so they cannot collide with a tier copy at the same px");
     }
     if (handler != null)
@@ -1380,7 +1381,7 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
             "A queued redraw is tied to that character, so it is never sent to someone else who appears in the same slot.",
             "Friends who are sitting, lying down, or holding a pose keep that pose when a redraw or reapply would have restarted their emote sound.",
             "When only sound files change, the character can be updated without a full redraw (see Noises); the dance is reloaded so a DJ's next track can start, and if it does not, that player is redrawn once.",
-            "Texture Cap can shrink oversized textures on small models, can clamp textures over 4K down to 4K, and can cap other players' eye textures at a chosen maximum size.",
+            "Texture Cap can shrink oversized textures on small models, can clamp textures to a chosen maximum (1k, 2k or 4k), and can cap other players' eye textures at a chosen maximum size.", // 1.15.6.421 wording
             "The Memory budget can order people within each priority tier nearest first or cheapest first (lowest VRAM), avoids flicker by favoring people who are already shown, and applies its settings only when you press Apply.",
             "The Noises list and window show people who are actually playing a sound or recently did, including sounds started by their animations or effects, and mute applies to those too.",
             "Unmuting or Reapply Last Data restarts a looping emote so their music comes back, without resetting a sitting friend's pose.",
@@ -1663,10 +1664,10 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     if (classifierSrc != null)
     {
         var t = File.ReadAllText(classifierSrc);
-        Expect(t.Contains("var protectedPath = paths.Exists(IsProtected);") && t.Contains("var blockedCap = (!protectedPath && cfg.TextureCapClamp4K) ? TextureCapTiers.Clamp4KPx : 0;"),
+        Expect(t.Contains("var protectedPath = paths.Exists(IsProtected);") && t.Contains("var blockedCap = (!protectedPath && clampOn) ? clampPx : 0;"),
             "416 I-1: an unowned protected texture (index/ID, VFX/UI, shared) never gets the 4K clamp");
         var i = t.IndexOf("if (paths.Exists(IsProtected))", StringComparison.Ordinal);
-        Expect(i > 0 && t.IndexOf("TextureCapTiers.Clamp4KPx, 0, false, \"clamped to 4K\"", i, StringComparison.Ordinal) > i
+        Expect(i > 0 && t.IndexOf("result.Add(new TextureDecision(hash, group.Key, clampPx, 0, false, TextureCapTiers.ClampReason(clampPx), Clamp: true));", i, StringComparison.Ordinal) > i
             && t.Substring(i, 220).Contains("index/ID, VFX/UI or shared texture") && t.Substring(i, 220).Contains("continue;"),
             "416 I-1: an unreferenced protected .tex is skipped before the 4K clamp decision is added");
     }
@@ -1770,7 +1771,7 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     Expect(TextureCapTiers.ReducedSize(4096, 2048, 2048) == (2048, 1024), "419: a non-square eye keeps its aspect ratio");
     Expect(TextureCapTiers.ReducedSize(8192, 8192, 2048) == (2048, 2048), "419: 8K eyes with N=2048 drop two mips to 2048");
     // TryTrim on synthetic files
-    var dir = Path.Combine(Path.GetTempPath(), "psync-texcap-419");
+    var dir = Path.Combine(Path.GetTempPath(), "psync-texcap-419-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(dir);
     try
     {
@@ -1809,8 +1810,8 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
         Expect(t.Contains("TextureCapTiers.ApplyEyeMax(cap, eye, cfg.TextureCapEnabled, cfg.TextureCapEyeFloorPx)"),
             "419: classification uses the tested eye-max rule (tiers never shrink eyes)");
         Expect(!t.Contains("cap < cfg.TextureCapEyeFloorPx) cap = cfg.TextureCapEyeFloorPx"), "419: the old eye-floor raise is gone");
-        Expect(t.Contains("return ClassifyClampOnly(map, ct);") && t.Contains("TryReadHeader(group.Key, out var header)")
-            && t.Contains("already within 4K") && t.Contains("!cfg.TextureCapEnabled && cfg.TextureCapClamp4K"),
+        Expect(t.Contains("return ClassifyClampOnly(map, clampPx, ct);") && t.Contains("if (!isProtected) headerRead = TexMipTrimmer.TryReadHeader(group.Key, out header);")
+            && t.Contains("!cfg.TextureCapEnabled && clampOn"),
             "416 L-2: when only the 4K clamp is on, Classify skips models/materials and checks the .tex header first");
         Expect(t.Contains("if (!cfg.TextureCapEnabled)") && t.Contains("return [];"), "419: with both options off, Classify does no work");
     }
@@ -1826,9 +1827,10 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
         var t = File.ReadAllText(svc419);
         Expect(t.Contains("public void NotifySettingsChanged()") && t.Contains("_decisions.Clear();") && t.Contains("new TextureCapReadyMessage(uid)"),
             "416 I-2: changing settings drops the last cap snapshot and asks visible pairs to reapply once");
-        Expect(t.Contains("var loosened = previous != null") && t.Contains("if (made > 0 || loosened)"),
+        // 1.15.6.421 (419 L-1): replaced by the applied-vs-wanted comparison, which covers loosened caps too
+        Expect(t.Contains("if (TextureCapTiers.NeedsReapply(applied, caps, made))"),
             "416 I-2: a job that loosened caps also triggers one reapply, even when no new copy was made");
-        Expect(t.Contains("Cache.TryGet(hash, choice.Cap, out var smallPath, out var smallSize, choice.Eye)"),
+        Expect(t.Contains("Cache.TryGet(hash, choice.Cap, out var smallPath, out var smallSize, choice.Eye, choice.Clamp)"),
             "419: ApplyCaps looks up eye-capped copies with the eye key");
     }
     if (ui419 != null)
@@ -1837,7 +1839,7 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
         Expect(t.Contains("TextureCapService.Instance?.NotifySettingsChanged();")
             && t.IndexOf("Enable texture size cap", StringComparison.Ordinal) is var e && e > 0
             && t.IndexOf("NotifySettingsChanged()", e, StringComparison.Ordinal) > e
-            && t.Contains("cfg.TextureCapClamp4K = clamp4k;") && t.Contains("SetTextureCapTiers(tiers)") && t.Contains("TextureCapEyeFloorPx = CapSizes[eye]"),
+            && t.Contains("cfg.TextureCapClamp4K = clampOn;") && t.Contains("SetTextureCapTiers(tiers)") && t.Contains("TextureCapEyeFloorPx = CapSizes[eye]"),
             "416 I-2: the enable box, the 4K clamp, the size tiers and the eye max all notify the service");
     }
 
@@ -1887,6 +1889,412 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     Expect(!CrashBlame.Classify(dalamudOurs).Foreign, "417 L-2: a PSync frame in Additional Information keeps the quarantine even if Call Stack names another plugin");
 }
 
+// 1.15.6.421: clamp size (1k/2k/4k), shrink sizes greyed by the clamp, eye max = min(eye, clamp)
+{
+    Expect(TextureCapTiers.ClampSizes.SequenceEqual(new[] { 1024, 2048, 4096 }), "421: the clamp offers 1k, 2k and 4k");
+    Expect(TextureCapTiers.NormalizeClampPx(0) == 4096 && TextureCapTiers.NormalizeClampPx(-5) == 4096 && TextureCapTiers.NormalizeClampPx(4096) == 4096 && TextureCapTiers.NormalizeClampPx(9999) == 4096,
+        "421: a missing or too-large clamp size is 4k");
+    Expect(TextureCapTiers.NormalizeClampPx(1024) == 1024 && TextureCapTiers.NormalizeClampPx(2048) == 2048 && TextureCapTiers.NormalizeClampPx(3000) == 2048
+        && TextureCapTiers.NormalizeClampPx(1500) == 1024 && TextureCapTiers.NormalizeClampPx(500) == 1024 && TextureCapTiers.NormalizeClampPx(4097) == 4096,
+        "421: a hand-edited clamp size snaps down to 1k/2k/4k (at least 1k)");
+    Expect(TextureCapTiers.ClampLabel(1024) == "1k" && TextureCapTiers.ClampLabel(2048) == "2k" && TextureCapTiers.ClampLabel(4096) == "4k", "421: clamp labels");
+    Expect(TextureCapTiers.ClampReason(4096) == "clamped to 4K" && TextureCapTiers.ClampReason(2048) == "clamped to 2K" && TextureCapTiers.ClampReason(1024) == "clamped to 1K", "421: clamp reasons");
+    Expect(TextureCapTiers.ApplyClamp(0, true, 2048) == 2048 && TextureCapTiers.ApplyClamp(0, true, 1024) == 1024 && TextureCapTiers.ApplyClamp(0, false, 1024) == 0,
+        "421: the clamp size applies with no tier; off leaves it alone");
+    Expect(TextureCapTiers.ApplyClamp(512, true, 2048) == 512 && TextureCapTiers.ApplyClamp(2048, true, 1024) == 1024 && TextureCapTiers.ApplyClamp(1024, true, 1024) == 1024,
+        "421: the tighter of tier and clamp wins");
+    Expect(TextureCapTiers.ApplyClamp4K(0, true) == 4096 && TextureCapTiers.ApplyClamp4K(1024, true) == 1024, "421: ApplyClamp4K is the 4k case of ApplyClamp");
+    // shrink sizes greyed out by a clamp below 4k
+    Expect(TextureCapTiers.TierCoveredByClamp(2048, true, 2048) && !TextureCapTiers.TierCoveredByClamp(1024, true, 2048) && !TextureCapTiers.TierCoveredByClamp(512, true, 2048),
+        "421: a 2k clamp greys out 2048 only");
+    Expect(TextureCapTiers.TierCoveredByClamp(2048, true, 1024) && TextureCapTiers.TierCoveredByClamp(1024, true, 1024) && !TextureCapTiers.TierCoveredByClamp(512, true, 1024) && !TextureCapTiers.TierCoveredByClamp(256, true, 1024),
+        "421: a 1k clamp greys out 1024 and 2048");
+    Expect(TextureCapTiers.Sizes.All(px => !TextureCapTiers.TierCoveredByClamp(px, true, 4096)) && TextureCapTiers.Sizes.All(px => !TextureCapTiers.TierCoveredByClamp(px, false, 1024)),
+        "421: a 4k clamp or a clamp that is off greys out nothing");
+    // eye max: always selectable, effective = min(eye choice, clamp)
+    Expect(TextureCapTiers.ApplyClamp(TextureCapTiers.ApplyEyeMax(0, true, true, 2048), true, 1024) == 1024, "421: 2048px eyes with a 1k clamp get 1024");
+    Expect(TextureCapTiers.ApplyClamp(TextureCapTiers.ApplyEyeMax(0, true, true, 512), true, 1024) == 512, "421: 512px eyes stay 512 under a 1k clamp");
+    Expect(TextureCapTiers.ApplyClamp(TextureCapTiers.ApplyEyeMax(256, true, true, 2048), true, 2048) == 2048, "421: eyes still ignore the tiers under the clamp");
+    // 419 audit I-1 eye-floor-semantics survivor: Math.Max(tierCap, eyeMax) must fail here
+    Expect(TextureCapTiers.ApplyEyeMax(1024, true, true, 256) == 256 && TextureCapTiers.ApplyEyeMax(2048, true, true, 512) == 512,
+        "421 (419 I-1): an eye max below the tier cap is a real max (eyes get N, not the tier)");
+    Expect(TextureCapTiers.NormalizeEyeMaxPx(0) == 0 && TextureCapTiers.NormalizeEyeMaxPx(1) == 256 && TextureCapTiers.NormalizeEyeMaxPx(9000) == 4096 && TextureCapTiers.NormalizeEyeMaxPx(1024) == 1024,
+        "421 (419 I-2): a hand-edited eye max is kept between 256 and 4096");
+    Expect(TextureCapTiers.ApplyEyeMax(0, true, true, 1) == 256, "421 (419 I-2): a hand-edited eye max of 1 no longer shrinks eyes to almost nothing");
+    // clamp cache key ownership
+    Expect(TextureCapTiers.IsClampCap(0, 2048, true, 2048) && TextureCapTiers.IsClampCap(4096, 2048, true, 2048) && !TextureCapTiers.IsClampCap(1024, 1024, true, 2048)
+        && !TextureCapTiers.IsClampCap(2048, 2048, true, 2048) && !TextureCapTiers.IsClampCap(0, 0, false, 2048),
+        "421: the clamp owns a cap only when no tighter (or equal) tier/eye cap decided it");
+}
+
+// 1.15.6.421 (419 audit I-1): clamp-only decisions with the protected-path skip and the size check
+{
+    Expect(TextureCapTiers.IsProtected("chara/common/texture/skin_m.tex") && TextureCapTiers.IsProtected("vfx/common/texture/x.tex") && TextureCapTiers.IsProtected("ui/icon/000000/000001.tex")
+        && TextureCapTiers.IsProtected("chara/equipment/e0001/texture/v01_c0101e0001_top_id.tex") && TextureCapTiers.IsProtected("chara/human/c0101/obj/face/f0001/texture/c0101f0001_fac_index.tex")
+        && TextureCapTiers.IsProtected("chara/x/dummy.tex"), "421: index/ID, VFX, UI, shared and dummy textures are protected");
+    Expect(!TextureCapTiers.IsProtected("chara/equipment/e0001/texture/v01_c0101e0001_top_d.tex") && !TextureCapTiers.IsProtected("chara/human/c0101/obj/body/b0001/texture/--c0101b0001_n.tex"),
+        "421: ordinary diffuse/normal textures are not protected");
+    var prot = TextureCapTiers.ClampOnlyDecision(TextureCapTiers.IsProtected("chara/equipment/e0001/texture/v01_c0101e0001_top_id.tex"), true, 8192, 8192, 4096);
+    Expect(prot.Cap == 0 && prot.Reason == "index/ID, VFX/UI or shared texture", "421 (419 I-1): an 8K protected map is never clamped (protected skip pinned)");
+    var big = TextureCapTiers.ClampOnlyDecision(false, true, 8192, 8192, 4096);
+    Expect(big.Cap == 4096 && big.Reason == "clamped to 4K", "421: an 8K texture is clamped to 4K");
+    var fits = TextureCapTiers.ClampOnlyDecision(false, true, 4096, 2048, 4096);
+    Expect(fits.Cap == 0 && fits.Reason == "already within 4K", "421 (419 I-1): a texture already within the clamp is left alone (NeedsReduction pinned)");
+    Expect(TextureCapTiers.ClampOnlyDecision(false, false, 0, 0, 4096).Cap == 0, "421: an unreadable header is left alone");
+    var two = TextureCapTiers.ClampOnlyDecision(false, true, 4096, 4096, 2048);
+    Expect(two.Cap == 2048 && two.Reason == "clamped to 2K", "421: a 2k clamp caps 4K textures at 2048");
+    Expect(TextureCapTiers.ClampOnlyDecision(false, true, 2048, 1024, 2048).Cap == 0, "421: 2048 textures are within a 2k clamp");
+}
+
+// 1.15.6.421 (419 audit L-1): reapply when the wanted caps differ from the applied ones, even with every copy cached
+{
+    var none = new Dictionary<string, (int Cap, bool Eye, bool Clamp)>();
+    var a1024 = new Dictionary<string, (int Cap, bool Eye, bool Clamp)> { ["A"] = (1024, false, false) };
+    var a2048 = new Dictionary<string, (int Cap, bool Eye, bool Clamp)> { ["A"] = (2048, false, false) };
+    var a1024c = new Dictionary<string, (int Cap, bool Eye, bool Clamp)> { ["A"] = (1024, false, true) };
+    var aZero = new Dictionary<string, (int Cap, bool Eye, bool Clamp)> { ["A"] = (0, false, false) };
+    Expect(TextureCapTiers.NeedsReapply(none, a1024, made: 0), "421 (419 L-1): after a settings change applied full size, cached copies still get a second apply (pre-warmed cache)");
+    Expect(!TextureCapTiers.NeedsReapply(a1024, a1024, made: 0), "421: the same caps as applied need no reapply (no loop)");
+    Expect(TextureCapTiers.NeedsReapply(a1024, none, made: 0) && TextureCapTiers.NeedsReapply(a1024, aZero, made: 0), "421: removed or zeroed caps reapply (turning a cap off)");
+    Expect(TextureCapTiers.NeedsReapply(a1024, a2048, made: 0) && TextureCapTiers.NeedsReapply(a2048, a1024, made: 0), "421: loosened and tightened caps reapply");
+    Expect(TextureCapTiers.NeedsReapply(a1024, a1024c, made: 0), "421: a cap that moves to the clamp's own key reapplies");
+    Expect(!TextureCapTiers.NeedsReapply(aZero, none, made: 0) && !TextureCapTiers.NeedsReapply(null, none, made: 0), "421: zero caps and nothing applied yet are not a change");
+    Expect(TextureCapTiers.NeedsReapply(a1024, a1024, made: 1), "421: new copies always reapply");
+}
+
+// 1.15.6.421 (419 audit L-3): startup eviction of the downscaled folder and the stream-read trimmer
+{
+    var now = new DateTime(2026, 12, 4, 12, 0, 0, DateTimeKind.Utc);
+    const long MB = 1024L * 1024;
+    var files = new List<(string Path, long Bytes, DateTime WriteUtc)>
+    {
+        ("d/A_1024.tex", 100 * MB, now.AddDays(-40)),
+        ("d/B_1024.tex", 100 * MB, now.AddDays(-3)),
+        ("d/C_2048.tex", 300 * MB, now.AddDays(-2)),
+        ("d/D_eye2048.tex", 50 * MB, now.AddHours(-1)),
+        ("d/E_1024.tex.x.tmp", 1 * MB, now.AddHours(-3)),
+        ("d/F_1024.tex.y.tmp", 1 * MB, now.AddMinutes(-5)),
+    };
+    var gone = TextureCapTiers.PickEvictions(files, now, 400 * MB, TimeSpan.FromDays(30));
+    Expect(gone.Contains("d/A_1024.tex") && gone.Contains("d/E_1024.tex.x.tmp") && !gone.Contains("d/F_1024.tex.y.tmp"), "421 (419 L-3): old copies and stale temp files go, a fresh temp file stays");
+    Expect(gone.Contains("d/B_1024.tex") && !gone.Contains("d/C_2048.tex") && !gone.Contains("d/D_eye2048.tex"), "421 (419 L-3): over the size limit the oldest copy goes first until it fits");
+    Expect(TextureCapTiers.PickEvictions(files.Skip(1).Take(3), now, 10_000 * MB, TimeSpan.FromDays(30)).Count == 0, "421: nothing is deleted under the limits");
+    // 1.15.6.422 (421 audit F-3): the size limit is inclusive, and fresh temp files never count toward it
+    var exact = new List<(string Path, long Bytes, DateTime WriteUtc)> { ("d/X_1024.tex", 100 * MB, now.AddDays(-2)), ("d/Y_1024.tex", 100 * MB, now.AddDays(-1)) };
+    Expect(TextureCapTiers.PickEvictions(exact, now, 200 * MB, TimeSpan.FromDays(30)).Count == 0, "422 (421 F-3): exactly at the size limit nothing is deleted");
+    Expect(TextureCapTiers.PickEvictions(exact, now, 200 * MB - 1, TimeSpan.FromDays(30)) is [ "d/X_1024.tex" ], "422 (421 F-3): one byte over the limit deletes only the oldest copy");
+    var withTmp = new List<(string Path, long Bytes, DateTime WriteUtc)> { ("d/X_1024.tex", 100 * MB, now.AddDays(-2)), ("d/Z_1024.tex.q.tmp", 50 * MB, now.AddMinutes(-1)) };
+    Expect(TextureCapTiers.PickEvictions(withTmp, now, 100 * MB, TimeSpan.FromDays(30)).Count == 0, "422 (421 F-3): a fresh temp file is neither deleted nor counted toward the limit");
+
+    var dir = Path.Combine(Path.GetTempPath(), "psync-trim-421-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var src = Path.Combine(dir, "src.tex");
+        var full = MakeTestTex(2048, 2048, 3);
+        // 1.15.6.422 (421 audit F-3): a non-periodic fill (the old i*31+7 repeats every 256 bytes, so mip 0 and mip 1 looked alike)
+        new Random(4221).NextBytes(full.AsSpan(TexMipTrimmer.HeaderSize));
+        File.WriteAllBytes(src, full[..(full.Length - 100)]);
+        Expect(!TexMipTrimmer.TryTrim(src, 1024, Path.Combine(dir, "o1.tex"), out _, out _, out _, out var r1) && r1 == "file shorter than its mips", "421: a truncated texture is refused without reading it whole");
+        File.WriteAllBytes(src, full);
+        var dst = Path.Combine(dir, "o2.tex");
+        var ok = TexMipTrimmer.TryTrim(src, 1024, dst, out _, out var w, out var h, out _);
+        var outBytes = ok ? File.ReadAllBytes(dst) : Array.Empty<byte>();
+        var expected = TexMipTrimmer.HeaderSize + TexMipTrimmer.MipSize(0x3420, 1024, 1024) + TexMipTrimmer.MipSize(0x3420, 512, 512);
+        Expect(ok && w == 1024 && h == 1024 && outBytes.Length == expected
+            && outBytes.AsSpan(TexMipTrimmer.HeaderSize).SequenceEqual(full.AsSpan((int)(TexMipTrimmer.HeaderSize + TexMipTrimmer.MipSize(0x3420, 2048, 2048)))),
+            "421 (419 L-3): the stream-read trimmer copies exactly the kept mips");
+        var mip0 = (int)TexMipTrimmer.MipSize(0x3420, 2048, 2048);
+        Expect(ok && !outBytes.AsSpan(TexMipTrimmer.HeaderSize, 64).SequenceEqual(full.AsSpan(TexMipTrimmer.HeaderSize, 64))
+            && outBytes.AsSpan(TexMipTrimmer.HeaderSize, 64).SequenceEqual(full.AsSpan(TexMipTrimmer.HeaderSize + mip0, 64)),
+            "422 (421 F-3): the payload starts at the first kept mip, not at mip 0");
+        File.WriteAllBytes(src, new byte[40]);
+        Expect(!TexMipTrimmer.TryTrim(src, 1024, Path.Combine(dir, "o3.tex"), out _, out _, out _, out var r3) && r3 == "too small", "421: a file shorter than the header is refused");
+    }
+    finally
+    {
+        try { Directory.Delete(dir, true); } catch { /* best effort */ }
+    }
+}
+
+// 1.15.6.421 (419 audit I-1): memory budget order survivors
+{
+    const long MB = 1024L * 1024;
+    PSyncBudgetOrder.Candidate C(string uid, int tier, float dist, long costMb, bool rendered = false) =>
+        new(uid, tier, dist, costMb < 0 ? -1 : costMb * MB, rendered);
+    string Names(List<PSyncBudgetOrder.Candidate> l) => string.Join(",", PSyncBudgetOrder.Order(l, c => c, PSyncBudgetOrder.CheapestFirst).Select(c => c.Uid));
+    Expect(Names(new() { C("cheap", 4, 90, 20), C("bigA", 4, 50, 1000), C("bigB", 4, 60, 1000), C("unk", 4, 1, -1) }) == "cheap,unk,bigA,bigB",
+        "421 (419 I-1): Order uses the unknown's median cost (an unknown near a cheap known person does not jump ahead of it)");
+    Expect(Names(new() { C("zero", 4, 99, 0), C("a", 4, 1, 1000), C("b", 4, 2, 1000) }) == "zero,a,b",
+        "421 (419 I-1): a known 0 cost is known, not unknown (it is not given the median)");
+    Expect(Names(new() { C("z1", 4, 90, 0), C("z2", 4, 91, 0), C("big", 4, 5, 1000), C("unk", 4, 1, -1) }) == "unk,z1,z2,big",
+        "421 (419 I-1): known 0 costs count toward the tier median");
+    Expect(Names(new() { C("f1", 1, 10, 2000), C("f2", 1, 11, 2000), C("f3", 1, 12, 2000), C("t4cheap", 4, 50, 10), C("unk", 4, 1, -1) }) == "f1,f2,f3,unk,t4cheap",
+        "421 (419 I-1): the median is taken per tier (other tiers' costs do not move an unknown)");
+    Expect(PSyncBudgetOrder.SortCost(-1, new long[] { 100 * MB, 500 * MB }) == 500 * MB && PSyncBudgetOrder.SortCost(-1, new long[] { 500 * MB, 100 * MB, 300 * MB, 700 * MB }) == 500 * MB,
+        "421 (419 I-1): an even count uses the upper median");
+}
+
+// 1.15.6.421 (419 audit L-2 and I-1): crash blame with compiler-generated names, the legacy Stack: fallback and the Call Stack stop
+{
+    Expect(!CrashBlame.Classify("Call Stack {\n  [0] ffxiv_dx11.exe+1 (MareSynchronos.Services.PSyncCrowdService+<>c.<Tick>b__3_0)\n  [1] PoseTool.dll+99 (PoseTool.Game.Posing.Skeletons.Bone.get_IsHidden)\n}\n").Foreign,
+        "421 (419 L-2): a PSync lambda frame on the Call Stack keeps the quarantine");
+    Expect(!CrashBlame.Classify("Call Stack {\n  [0] ffxiv_dx11.exe+1 (MareSynchronos.X.<Run>d__5.MoveNext())\n  [1] PoseTool.dll+99 (PoseTool.Game.Posing.Skeletons.Bone.get_IsHidden)\n}\n").Foreign,
+        "421 (419 L-2): a PSync async state machine frame on the Call Stack keeps the quarantine");
+    Expect(!CrashBlame.Classify("Call Stack {\n  [0] x.dll+1 (MareSynchronos.Y`1[System.Int32].Get)\n  [1] PoseTool.dll+99 (PoseTool.A.B)\n}\n").Foreign,
+        "421 (419 L-2): a generic PSync frame keeps the quarantine");
+    Expect(CrashBlame.Classify("Call Stack {\n  [0] PoseTool.dll+99 (PoseTool.Game.Posing+<>c.<Apply>b__1_0)\n}\n") is { Foreign: true, Culprit: "PoseTool" },
+        "421 (419 L-2): another plugin's lambda frame is still foreign");
+    const string legacy = "Stack:\n   at MareSynchronos.PlayerData.Handlers.GameObjectHandler.Update()\n}\nCall Stack {\n  [0] PoseTool.dll+99 (PoseTool.Game.Posing.Skeletons.Bone.get_IsHidden)\n}\n";
+    Expect(!CrashBlame.Classify(legacy).Foreign, "421 (419 I-1): the legacy Stack: section is read before the Call Stack (fallback pinned)");
+    const string stop = "Additional Information\n{\nSystem.Exception: boom\n   at PoseTool.Game.Posing.Skeletons.Bone.get_IsHidden()\n}\nCall Stack {\n  [0] ffxiv_dx11.exe+1\n}\nNested exception\n   at MareSynchronos.Late.Frame()\n";
+    Expect(CrashBlame.Classify(stop) is { Foreign: true, Culprit: "PoseTool" }, "421 (419 I-1): Additional Information stops at Call Stack (frames after it are not read)");
+    Expect(CrashBlame.Classify("Call Stack {\n  [0] x.dll+1 (<PrivateImplementationDetails>.ComputeHash)\n}\n") is { Foreign: false, Reason: "only runtime frames" },
+        "422 (421 F-3): a managed frame whose type starts with '<' is still read as a managed frame (a runtime frame, not a native crash)");
+}
+
+// 1.15.6.421: mute stops music with "skip the redraw for sound-only changes" on
+{
+    Expect(SoundOnlyRefreshRule.FilterChanged(true, "sig-unmuted", "sig-muted"), "421 mute: a filter signature change is a filter change (the stripped copy's hash differs, it no longer matters)");
+    Expect(!SoundOnlyRefreshRule.FilterChanged(true, "sig", "sig"), "421 mute: the same signature is not a filter change");
+    Expect(!SoundOnlyRefreshRule.FilterChanged(false, "a", "b") && !SoundOnlyRefreshRule.FilterChanged(true, null, "b"), "421 mute: nothing applied yet is not a filter change");
+    IEnumerable<string>[] P(params string[][] e) => e;
+    var withSounds = P(new[] { "sound/a.scd" }, new[] { "sound/b.scd", "sound/b2.scd" }, new[] { "vfx/x.avfx" });
+    var muted = P(new[] { "vfx/x.avfx" });
+    Expect(SoundOnlyRefreshRule.IsNetSoundRemoval(withSounds, muted), "421 mute: muting (every .scd stripped) is a net sound removal, so it redraws");
+    Expect(SoundOnlyRefreshRule.IsNetSoundRemoval(withSounds, P(new[] { "sound/a.scd" }, new[] { "vfx/x.avfx" })), "421 mute: a partial strip (whitelist keeps some) is a net removal");
+    Expect(!SoundOnlyRefreshRule.IsNetSoundRemoval(withSounds, withSounds), "421: same paths (a DJ track replaced in place) is not a removal");
+    Expect(!SoundOnlyRefreshRule.IsNetSoundRemoval(P(new[] { "sound/a.scd" }), P(new[] { "sound/b.scd" })), "421: swapping one track path for another is not a net removal");
+    Expect(!SoundOnlyRefreshRule.IsNetSoundRemoval(muted, withSounds) && !SoundOnlyRefreshRule.IsNetSoundRemoval(null, null), "421: adding sounds (unmute) is not a removal");
+    Expect(SoundOnlyRefreshRule.IsNetSoundRemoval(P(new[] { "sound/a.SCD" }, new[] { "vfx/x.avfx" }), muted), "422 (421 F-3): an upper-case .SCD path counts as a sound");
+    var ext = FindSource("PlayerSync", "Utils", "VariousExtensions.cs");
+    var fork = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.Fork.cs");
+    var hnd = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
+    Expect(ext != null && fork != null && hnd != null, "421 mute sources found");
+    if (ext != null)
+    {
+        var t = File.ReadAllText(ext);
+        var i = t.IndexOf("soundOnlyTransients = IsSoundOnlyReplacementDiff(", StringComparison.Ordinal);
+        var n = t.IndexOf("SoundOnlyRefreshRule.IsNetSoundRemoval(", StringComparison.Ordinal);
+        var s = t.IndexOf("var skipSoundOnly =", StringComparison.Ordinal);
+        Expect(i > 0 && n > i && s > n && t.Substring(n, s - n).Contains("soundOnlyTransients = false;"),
+            "421 mute: CheckUpdatedData clears sound-only on a net removal before deciding to skip the redraw (skip on: mute redraws)");
+        Expect(t.Contains("changes.Add(PlayerChanges.ForcedRedraw);") && t.Contains("&& VierAIConfigStore.Current.SkipRedrawOnSoundOnlyChanges"),
+            "421 mute: with skip off a transient change still redraws (unchanged)");
+    }
+    if (fork != null)
+    {
+        var t = File.ReadAllText(fork);
+        var f = t.Substring(t.IndexOf("private bool ForkFilterChanged(", StringComparison.Ordinal));
+        f = f.Substring(0, f.IndexOf("private void ForkResetDebounce()", StringComparison.Ordinal));
+        Expect(f.Contains("SoundOnlyRefreshRule.FilterChanged(baseline != null, appliedSig, sig)") && !f.Contains("DataHash"),
+            "421 mute: ForkFilterChanged no longer compares the stripped copy's hash");
+    }
+    if (hnd != null)
+    {
+        var t = File.ReadAllText(hnd);
+        var f = t.IndexOf("if (filterChanged)\n", StringComparison.Ordinal) is var a && a > 0 ? a : t.IndexOf("if (filterChanged)\r\n", StringComparison.Ordinal);
+        Expect(f > 0 && t.IndexOf("filterPlayer.Add(PlayerChanges.ForcedRedraw);", f, StringComparison.Ordinal) > f, "421 mute: a filter change adds ForcedRedraw");
+        Expect(!t.Contains("FullRestart") || !t.Substring(t.IndexOf("if (filterChanged)", StringComparison.Ordinal), 400).Contains("FullRestart"), "421 mute: the stop is a redraw, not the DJ watchdog or a full restart");
+    }
+}
+
+// 1.15.6.421: settings UI, config and wiring for the clamp size
+{
+    var ui = FindSource("PlayerSync", "UI", "SettingsUi.TextureCap.cs");
+    var cfg = FindSource("PlayerSync", "Services", "VierAIConfig.cs");
+    var cls = FindSource("PlayerSync", "Services", "TextureCap", "TextureSizeClassifier.cs");
+    var cache = FindSource("PlayerSync", "Services", "TextureCap", "DownscaledTextureCache.cs");
+    var svc = FindSource("PlayerSync", "Services", "TextureCap", "TextureCapService.cs");
+    var about = FindSource("PlayerSync", "UI", "SettingsUi.VierAIAbout.cs");
+    Expect(ui != null && cfg != null && cls != null && cache != null && svc != null && about != null, "421 sources found");
+    if (ui != null)
+    {
+        var t = File.ReadAllText(ui);
+        var indent = t.IndexOf("using (ImRaii.PushIndent())", StringComparison.Ordinal);
+        var box = t.IndexOf("ImGui.Checkbox(\"Clamp max texture size to##texcapClamp\", ref clampOn)", StringComparison.Ordinal);
+        var combo = t.IndexOf("ImGui.Combo(\"##texcapClampPx\", ref clampIndex, ClampLabels, ClampLabels.Length)", StringComparison.Ordinal);
+        var capOff = t.IndexOf("using (ImRaii.Disabled(!cfg.TextureCapEnabled))", StringComparison.Ordinal);
+        Expect(indent > 0 && box > indent && combo > box && capOff > combo, "421: the clamp row is indented, reads 'Clamp max texture size to' + a dropdown, and is not greyed by the size cap");
+        Expect(t.Contains("private static readonly string[] ClampLabels = [\"1k\", \"2k\", \"4k\"];") && !t.Contains("Clamp >4k to 4k"), "421: the clamp dropdown offers 1k/2k/4k and the old label is gone");
+        Expect(t.Contains("private static readonly string[] CapLabels = [\"256px\", \"512px\", \"1024px\", \"2048px\"];") && t.Contains("ImGui.TextUnformatted(\"max for eye textures\")") && !t.Contains("\"px max for eye textures\""),
+            "421: the eye dropdown items carry the px and the text after reads 'max for eye textures'");
+        Expect(t.Contains("var covered = TextureCapTiers.TierCoveredByClamp(t.Px, cfg.TextureCapClamp4K, clampPx);") && t.Contains("using (ImRaii.Disabled(covered))") && t.Contains("using (ImRaii.Disabled(!on || covered))"),
+            "421: shrink sizes at or above a clamp below 4k are greyed out (checkbox and cm)");
+        var eyeCombo = t.IndexOf("ImGui.Combo(\"##texcapEyeFloor\"", StringComparison.Ordinal);
+        var eyeBlock = t.Substring(t.IndexOf("var eye = Array.IndexOf(CapSizes", StringComparison.Ordinal), eyeCombo - t.IndexOf("var eye = Array.IndexOf(CapSizes", StringComparison.Ordinal));
+        Expect(eyeCombo > 0 && !eyeBlock.Contains("Disabled") && !eyeBlock.Contains("covered"), "421: the eye dropdown is never greyed by the clamp");
+        // 419 audit I-1 Notify wiring survivors: each control that changes the clamp or eye setting asks for a reapply
+        string Block(string start, string end) { var a = t.IndexOf(start, StringComparison.Ordinal); var b = a < 0 ? -1 : t.IndexOf(end, a, StringComparison.Ordinal); return a < 0 || b < 0 ? "" : t[a..b]; }
+        Expect(Block("ImGui.Checkbox(\"Clamp max texture size to##texcapClamp\"", "ImGui.SameLine();").Contains("TextureCapService.Instance?.NotifySettingsChanged();"), "421 (419 I-1): the clamp checkbox notifies the service");
+        Expect(Block("ImGui.Combo(\"##texcapClampPx\"", "_uiShared.DrawHelpText(").Contains("TextureCapService.Instance?.NotifySettingsChanged();"), "421: the clamp size dropdown notifies the service");
+        Expect(Block("ImGui.Combo(\"##texcapEyeFloor\"", "ImGui.SameLine();").Contains("TextureCapService.Instance?.NotifySettingsChanged();"), "421 (419 I-1): the eye dropdown notifies the service");
+        Expect(t.Contains("_uiShared.DrawHelpText(\"Other players' textures larger than this size (1k = 1024, 2k = 2048, 4k = 4096 px)") && t.Contains("a 1k clamp keeps eyes at 1024 px"), "421: the (i) texts explain the clamp size and the eye interaction");
+    }
+    if (cfg != null)
+    {
+        var t = File.ReadAllText(cfg);
+        Expect(t.Contains("public int TextureCapClampPx { get; set; } = 4096;") && t.Contains("Try(nameof(VierAIConfig.TextureCapClampPx), el => target.TextureCapClampPx = el.GetInt32());")
+            && t.Contains("public bool TextureCapClamp4K { get; set; } = true;"),
+            "421: the clamp size is saved and loaded; an older config keeps the clamp on at 4k (no field = defaults)");
+    }
+    if (cls != null)
+    {
+        var t = File.ReadAllText(cls);
+        Expect(t.Contains("var clampPx = TextureCapTiers.NormalizeClampPx(cfg.TextureCapClampPx);") && t.Contains("cap = TextureCapTiers.ApplyClamp(cap, clampOn, clampPx);") && !t.Contains("Clamp4KPx"),
+            "421: classification uses the chosen clamp size everywhere");
+        Expect(t.Contains("public static bool IsProtected(string texGamePath) => TextureCapTiers.IsProtected(texGamePath);") && t.Contains("var isProtected = paths.Exists(IsProtected);")
+            && t.Contains("TextureCapTiers.ClampOnlyDecision(isProtected, headerRead, header.Width, header.Height, clampPx)"),
+            "421 (419 I-1): clamp-only uses the tested decision with the protected skip");
+        Expect(t.Contains("var blockedCap = (!protectedPath && clampOn) ? clampPx : 0;"), "421: unowned textures get the clamp size unless protected");
+    }
+    if (cache != null)
+    {
+        var t = File.ReadAllText(cache);
+        Expect(t.Contains(": clamp && cap != TextureCapTiers.Clamp4KPx ? $\"{hash.ToUpperInvariant()}_clamp{cap}\"") && t.Contains("eye ? $\"{hash.ToUpperInvariant()}_eye{cap}\""),
+            "421: clamp copies below 4k use HASH_clampN, 4k keeps HASH_4096 (416-420 copies reused)");
+        Expect(t.Contains("TextureCapTiers.PickEvictions(files, nowUtc, MaxFolderBytes, MaxCopyAge)") && t.Contains("MaxFolderBytes = 4L * 1024 * 1024 * 1024"), "421 (419 L-3): the downscaled folder is bounded");
+    }
+    if (svc != null)
+    {
+        var t = File.ReadAllText(svc);
+        Expect(t.Contains("TextureCapTiers.NeedsReapply(applied, caps, made)") && !t.Contains("var loosened"), "421 (419 L-1): Process reapplies by comparing with what was applied");
+        Expect(t.Contains("_applied[user.UID] = new(StringComparer.OrdinalIgnoreCase);") && t.Contains("_applied[user.UID] = decisions;"), "421 (419 L-1): every apply records the caps it used");
+        var n = t.Substring(t.IndexOf("public void NotifySettingsChanged()", StringComparison.Ordinal));
+        n = n.Substring(0, n.IndexOf("private void WorkerLoop()", StringComparison.Ordinal));
+        Expect(n.Contains("_decisions.Clear();") && n.Contains("_swapped.Clear();") && n.Contains("_mediator.Publish(new TextureCapReadyMessage(uid));"),
+            "421 (419 I-1): NotifySettingsChanged clears the snapshot and the swapped sizes and asks visible pairs to reapply");
+        Expect(t.Contains("Cache.EvictAtStartup(DateTime.UtcNow)") && t.IndexOf("Cache.EvictAtStartup", StringComparison.Ordinal) < t.IndexOf("new Thread(WorkerLoop)", StringComparison.Ordinal),
+            "421 (419 L-3): eviction runs at startup before the workers start");
+    }
+    if (about != null)
+    {
+        var t = File.ReadAllText(about);
+        Expect(t.Contains("can clamp textures to a chosen maximum (1k, 2k or 4k)"), "421: the About tab describes the clamp size");
+    }
+}
+
+// 1.15.6.421 (420 audit F-1): profile pictures decode PNG/JPEG only, first frame, no metadata (ImageSharp 3.2 needs a license key to build)
+{
+    Expect(ImageTools.PngJpegOnly.SkipMetadata && ImageTools.PngJpegOnly.MaxFrames == 1
+        && ImageTools.PngJpegOnly.Configuration.ImageFormats.Select(f => f.Name).OrderBy(n => n).SequenceEqual(new[] { "JPEG", "PNG" }),
+        "421 (F-1): the profile picture decoder knows only PNG and JPEG, reads one frame and skips ICC/EXIF metadata");
+    using var img = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(64, 32);
+    using var jpg = new MemoryStream();
+    SixLabors.ImageSharp.ImageExtensions.SaveAsJpeg(img, jpg);
+    var png = ImageTools.ConvertJpegToPng(jpg.ToArray());
+    Expect(png.Length > 8 && png[1] == (byte)'P' && png[2] == (byte)'N' && png[3] == (byte)'G', "421 (F-1): a JPEG profile picture converts to PNG");
+    using (var back = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(ImageTools.PngJpegOnly, png))
+        Expect(back.Width == 64 && back.Height == 32, "421 (F-1): the PNG decodes with the PNG/JPEG-only options");
+    using var bmp = new MemoryStream();
+    SixLabors.ImageSharp.ImageExtensions.SaveAsBmp(img, bmp);
+    var refused = false;
+    try { using var x = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(ImageTools.PngJpegOnly, bmp.ToArray()); }
+    catch (SixLabors.ImageSharp.UnknownImageFormatException) { refused = true; }
+    Expect(refused, "421 (F-1): other formats (BMP here) are not decoded");
+}
+
+// 1.15.6.422 (421 audit F-1): the applied file list stands in for the cached data when the cached data is the received data that
+// was applied (compared by the received hash, not by the hash of the filtered copy). Models the handler: SetPairCharacterData stores
+// the received data, ForkSetApplied stores the filtered copy plus the received hash, the next apply reads the cached copy.
+{
+    var received = new BaselineFake("H-received", new[] { "sound/dj1.scd", "chara/body.mdl" });
+    var filtered = new BaselineFake("H-filtered", new[] { "chara/body.mdl" }); // muted: sounds stripped, so its own hash differs
+    var cached = new BaselineFake("H-received", new[] { "sound/dj1.scd", "chara/body.mdl" });
+    static BaselineFake Swap(BaselineFake c, BaselineFake a) => c with { Files = a.Files };
+    var oldRule = string.Equals(cached.Hash, filtered.Hash, StringComparison.Ordinal) ? Swap(cached, filtered) : cached;
+    var baseline = SoundOnlyRefreshRule.AppliedBaseline(cached, cached.Hash, filtered, received.Hash, Swap);
+    Expect(oldRule.Files.Length == 2 && baseline != null && baseline.Files.SequenceEqual(new[] { "chara/body.mdl" }),
+        "422 (421 F-1): a muted pair's diff baseline is what was applied (the old filtered-hash compare never matched)");
+    // the DJ changes track while muted: the new filtered data equals the applied one, so the diff sees no removal and no redraw
+    var nextFiltered = new[] { "chara/body.mdl" };
+    var removal = SoundOnlyRefreshRule.IsNetSoundRemoval(new[] { baseline!.Files.AsEnumerable() }, new[] { nextFiltered.AsEnumerable() });
+    Expect(!removal, "422 (421 F-1): a muted DJ's track change is not a net sound removal against the applied baseline (no full redraw per track)");
+    var oldRemoval = SoundOnlyRefreshRule.IsNetSoundRemoval(new[] { oldRule.Files.AsEnumerable() }, new[] { nextFiltered.AsEnumerable() });
+    Expect(oldRemoval, "422 (421 F-1): with the old baseline the same track change looked like a removal (the redraw the audit found)");
+    Expect(SoundOnlyRefreshRule.AppliedBaseline(cached with { Hash = "H-newer" }, "H-newer", filtered, received.Hash, Swap)!.Files.Length == 2,
+        "422 (421 F-1): newer received data than what was applied keeps the cached list");
+    Expect(SoundOnlyRefreshRule.AppliedBaseline(cached, cached.Hash, null, received.Hash, Swap) == cached
+        && SoundOnlyRefreshRule.AppliedBaseline(cached, cached.Hash, filtered, null, Swap) == cached
+        && SoundOnlyRefreshRule.AppliedBaseline<BaselineFake>(null, null, filtered, received.Hash, Swap) == null,
+        "422 (421 F-1): nothing applied, no stored hash, or no cache keeps the cached data");
+    var forkSrc = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.Fork.cs");
+    var hndSrc = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
+    var ft = forkSrc != null ? File.ReadAllText(forkSrc) : "";
+    var ht = hndSrc != null ? File.ReadAllText(hndSrc) : "";
+    Expect(ft.Contains("_forkAppliedReceivedHash = receivedHash;") && ft.Contains("SoundOnlyRefreshRule.AppliedBaseline(cached, cached?.DataHash.Value, applied, appliedReceivedHash,")
+        && !ft.Contains("cached.DataHash.Value, applied.DataHash.Value"),
+        "422 (421 F-1): the handler stores the received hash and compares the cached hash with it");
+    Expect(ht.Contains("ForkSetApplied(dataApplication.CharacterData, dataApplication.ReceivedData);") && ht.Contains("ForkSetApplied(charaData, dataApplication.ReceivedData);")
+        && ht.Contains("SetPairCharacterData(dataApplication.ReceivedData ?? charaData);") && ht.Contains("ForkSetApplied(null, null);"),
+        "422 (421 F-1): every apply path passes the received data next to the applied copy");
+}
+
+// 1.15.6.423: an unmute that arrives while the mute's forced redraw is still running is queued and runs once when it ends.
+// Models the handler: one running application id, the gate, and the filter rule the queued run uses (latest state wins).
+{
+    var sim = new UnmuteSim();
+    // mute: its forced redraw starts and is still waiting for the draw
+    sim.SetMuted(true); Expect(sim.Request(byUser: false) == "started", "423: the mute starts its own application");
+    // unmute 2.6 s later, mute apply still running: queued, not dropped
+    sim.SetMuted(false); Expect(sim.Request(byUser: true) == "queued", "423: an unmute during the running mute redraw is queued");
+    Expect(sim.End() is { Ran: true, ByUser: true, Redraw: true } && !sim.AppliedMuted,
+        "423: when the mute redraw ends, the queued unmute reapply runs once, redraws (filter changed) and restores the sounds");
+    Expect(sim.End() is { Ran: false }, "423: the queued reapply runs once, it does not loop");
+    // unmute after the mute finished: starts at once
+    var s2 = new UnmuteSim();
+    s2.SetMuted(true); s2.Request(false); s2.End();
+    s2.SetMuted(false); Expect(s2.Request(byUser: true) == "started" && s2.End() is { Ran: false } && !s2.AppliedMuted, "423: an unmute after the mute finished starts at once");
+    // rapid mute / unmute / mute: one run, ends muted, no redraw needed (the state is the one already applied)
+    var s3 = new UnmuteSim();
+    s3.SetMuted(true); s3.Request(false);
+    s3.SetMuted(false); s3.Request(true);
+    s3.SetMuted(true); Expect(s3.Request(false) == "queued", "423: a second request while busy joins the queue");
+    Expect(s3.End() is { Ran: true, Redraw: false } && s3.AppliedMuted && s3.End() is { Ran: false }, "423: rapid mute/unmute/mute ends muted after a single queued run");
+    // the skip-redraw option does not change the decision: an unmute is a filter change, which always forces the redraw
+    foreach (var skip in new[] { true, false })
+        Expect(SoundOnlyRefreshRule.FilterChanged(true, "sig-muted", "sig-unmuted") && !SoundOnlyRefreshRule.IsNetSoundRemoval(new[] { new[] { "vfx/x.avfx" }.AsEnumerable() }, new[] { new[] { "sound/a.scd", "vfx/x.avfx" }.AsEnumerable() }),
+            $"423: with skip {(skip ? "on" : "off")} the queued unmute is a filter change (forced redraw), not a sound-only skip");
+    var g = new ReapplyAfterCurrent();
+    Expect(!g.TryTake(out _) && !g.Pending, "423: nothing queued, nothing to run");
+    g.Queue(false); g.Queue(true); g.Queue(false);
+    Expect(g.TryTake(out var gu) && gu && !g.TryTake(out _), "423: queued requests collapse into one run and keep 'by user'");
+    g.Queue(true); g.Clear(); Expect(!g.TryTake(out _), "423: Clear drops a queued run");
+
+    var hs = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
+    var ms = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationManager.cs");
+    var ps = FindSource("PlayerSync", "PlayerData", "Pairs", "Pair.cs");
+    var us = FindSource("PlayerSync", "Services", "UnmuteSoundRestore.cs");
+    var h = hs != null ? File.ReadAllText(hs) : ""; var m = ms != null ? File.ReadAllText(ms) : ""; var p = ps != null ? File.ReadAllText(ps) : ""; var u = us != null ? File.ReadAllText(us) : "";
+    var end = h.IndexOf("public void EndDataApplcation(Guid appId)", StringComparison.Ordinal);
+    Expect(end > 0 && h.IndexOf("runQueued = _psyncReapplyAfterCurrent.TryTake(out queuedByUser);", end, StringComparison.Ordinal) > end
+        && h.Contains("if (runQueued) PSyncRunQueuedReapply(queuedByUser);") && h.Contains("if (byUser) ForkBypassDebounceOnce();")
+        && h.Contains("Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: true));"),
+        "423: ending an application runs the queued reapply once, forced, with the user flags set again");
+    Expect(m.Contains("if (pair.QueueReapplyIfBusy())") && !m.Contains("another application is already running!\",\n                        applicationBase, pair.PairUIDName);\n\n                    break;"),
+        "423: a cached reapply refused by a running application is queued, not dropped");
+    Expect(p.Contains("if (DataHandler?.PSyncQueueReapplyIfBusy(byUser: true) == true) return true;") && p.Contains("public bool ReapplyCachedDataByUser()"),
+        "423: a user reapply (unmute) while busy is queued as a user reapply");
+    Expect(u.Contains("if (!pair.ReapplyCachedDataByUser()) _last.TryRemove(uid, out _);"), "423: the unmute restore does not count a reapply that could not run");
+}
+
+// 1.15.6.422: ImageSharp 3.2 (fixed advisories) with the build-time key from the environment only; PNG/JPEG-only decode stays
+{
+    var csproj = FindSource("PlayerSync", "PlayerSync.csproj");
+    var props = FindSource("Directory.Build.props");
+    var ignore = FindSource(".gitignore");
+    Expect(csproj != null && File.ReadAllText(csproj).Contains("<PackageReference Include=\"SixLabors.ImageSharp\" Version=\"3.2.1\" />"),
+        "422: the plugin references ImageSharp 3.2.1");
+    Expect((System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(SixLabors.ImageSharp.Image).Assembly)?.InformationalVersion ?? "").StartsWith("3.2.", StringComparison.Ordinal), "422: the tests run against ImageSharp 3.2 or later");
+    Expect(props != null && File.ReadAllText(props).Contains("<SixLaborsLicenseKey>$(SIXLABORS_LICENSE_KEY)</SixLaborsLicenseKey>"),
+        "422: the Six Labors key comes from SIXLABORS_LICENSE_KEY, not from a file in the repo");
+    Expect(ignore != null && File.ReadAllText(ignore).Contains("*.lic"), "422: license files are git-ignored");
+    var imageTools = FindSource("PlayerSync", "Utils", "ImageTools.cs");
+    var editProfile = FindSource("PlayerSync", "UI", "EditProfileUi.cs");
+    Expect(imageTools != null && editProfile != null && File.ReadAllText(editProfile).Contains("Image.Load<Rgba32>(ImageTools.PngJpegOnly, pngBytes)"),
+        "422: profile pictures still decode with the PNG/JPEG-only, no-metadata options");
+}
+
 if (failed != 0)
 {
     Console.Error.WriteLine($"{failed} failed, {passed} passed");
@@ -1895,3 +2303,36 @@ if (failed != 0)
 
 Console.WriteLine($"{passed} tests passed");
 return 0;
+
+// 1.15.6.422 (421 audit F-1): a stand-in for CharacterData in the baseline test
+internal sealed record BaselineFake(string Hash, string[] Files);
+
+// 1.15.6.423: a model of one pair's application gate (running id + ReapplyAfterCurrent) and the filter rule a run uses
+internal sealed class UnmuteSim
+{
+    private readonly ReapplyAfterCurrent _gate = new();
+    private bool _running;
+    private bool _wantMuted;
+    public bool AppliedMuted { get; private set; }
+    public void SetMuted(bool muted) => _wantMuted = muted;
+    /// <summary>"started" (runs now, applying the current state when it ends) or "queued" (another application is running).</summary>
+    public string Request(bool byUser)
+    {
+        if (_running) { _gate.Queue(byUser); return "queued"; }
+        _running = true;
+        _pendingState = _wantMuted;
+        return "started";
+    }
+    private bool _pendingState;
+    public readonly record struct EndResult(bool Ran, bool ByUser, bool Redraw);
+    /// <summary>The running application finishes; a queued reapply then runs at once with the filter state of that moment.</summary>
+    public EndResult End()
+    {
+        if (_running) { AppliedMuted = _pendingState; _running = false; }
+        if (!_gate.TryTake(out var byUser)) return new EndResult(false, false, false);
+        var before = AppliedMuted;
+        var redraw = SoundOnlyRefreshRule.FilterChanged(true, before ? "sig-muted" : "sig-unmuted", _wantMuted ? "sig-muted" : "sig-unmuted");
+        AppliedMuted = _wantMuted;
+        return new EndResult(true, byUser, redraw);
+    }
+}
