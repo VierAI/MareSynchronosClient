@@ -3,12 +3,11 @@
   <PropertyGroup>
     <Authors></Authors>
     <Company></Company>
-    <Version>1.15.6.423</Version>
+    <Version>1.15.6.444</Version>
     <PSyncUpstreamVersion>1.15.6.4</PSyncUpstreamVersion>
     <Description></Description>
     <Copyright></Copyright>
     <PackageProjectUrl>https://github.com/MareSynchronos/client</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/VierAI/MareSynchronosClient</RepositoryUrl><!-- public builds: SourceLink points at the public repo -->
   </PropertyGroup>
   <ItemGroup>
     <AssemblyMetadata Include="PSyncUpstreamVersion" Value="$(PSyncUpstreamVersion)" />

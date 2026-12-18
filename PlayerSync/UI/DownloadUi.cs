@@ -79,12 +79,21 @@ public class DownloadUi : WindowMediatorSubscriberBase
         Mediator.Subscribe<DownloadStartedMessage>(this, (msg) =>
         {
             _rowOrder.TryAdd(msg.BatchInfo, Interlocked.Increment(ref _rowSequence)); // 1.15.6.213: stable order within a tier
+            _rowStartTick.TryAdd(msg.BatchInfo, Environment.TickCount64);
             _currentDownloads[msg.BatchInfo] = msg.DownloadStatus;
         });
         Mediator.Subscribe<DownloadFinishedMessage>(this, (msg) =>
         {
             _currentDownloads.TryRemove(msg.BatchInfo, out _);
             _rowOrder.TryRemove(msg.BatchInfo, out _);
+            _rowStartTick.TryRemove(msg.BatchInfo, out _);
+        });
+        // 1.15.6.427 (PFAF-28): a disconnect ends every transfer; no row may outlive it.
+        Mediator.Subscribe<DisconnectedMessage>(this, (_) =>
+        {
+            _currentDownloads.Clear();
+            _rowOrder.Clear();
+            _rowStartTick.Clear();
         });
         Mediator.Subscribe<GposeStartMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<GposeEndMessage>(this, (_) => IsOpen = true);
@@ -148,17 +157,19 @@ public class DownloadUi : WindowMediatorSubscriberBase
             try
             {
                 // Only transfers that are actually running are listed; everyone else is counted in the summary line below.
-                var rows = ActiveRows(out var waitingCount);
+                var rows = ActiveRows(out var waitingCount, out var waitingNames);
                 foreach (var item in rows)
                 {
                     var dlSlot = item.Value.Count(c => c.Value.DownloadStatus == DownloadStatus.WaitingForSlot);
                     var dlQueue = item.Value.Count(c => c.Value.DownloadStatus == DownloadStatus.WaitingForQueue);
                     var dlProg = item.Value.Count(c => c.Value.DownloadStatus == DownloadStatus.Downloading);
                     var dlDecomp = item.Value.Count(c => c.Value.DownloadStatus == DownloadStatus.Decompressing);
+                    var dlDone = item.Value.Count(c => c.Value.DownloadStatus == DownloadStatus.Finalized);
                     var totalFiles = item.Value.Sum(c => c.Value.TotalFiles);
                     var transferredFiles = item.Value.Sum(c => c.Value.TransferredFiles);
                     var totalBytes = item.Value.Sum(c => c.Value.TotalBytes);
                     var transferredBytes = item.Value.Sum(c => c.Value.TransferredBytes);
+                    var finalizing = DownloadFinalizeRules.ShowFinalizing(dlProg, dlDecomp, dlDone, totalFiles, transferredBytes, totalBytes);
 
                     UiSharedService.DrawOutlinedFont($"▼", ImGuiColors.DalamudWhite, new Vector4(0, 0, 0, 255), 1);
                     ImGui.SameLine();
@@ -168,15 +179,17 @@ public class DownloadUi : WindowMediatorSubscriberBase
                         ImGuiColors.DalamudWhite, new Vector4(0, 0, 0, 255), 1);
                     ImGui.NewLine();
                     ImGui.SameLine(xDistance);
+                    var bytesText = $"{transferredFiles}/{totalFiles} ({UiSharedService.ByteToString(transferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(totalBytes)})";
                     UiSharedService.DrawOutlinedFont(
-                        $"{transferredFiles}/{totalFiles} ({UiSharedService.ByteToString(transferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(totalBytes)})",
+                        DownloadFinalizeRules.Label(finalizing, transferredFiles, totalFiles, bytesText),
                         ImGuiColors.DalamudWhite, new Vector4(0, 0, 0, 255), 1);
                 }
 
-                var summary = WaitingSummaryText(waitingCount);
+                var summary = WaitingSummaryText(waitingCount, waitingNames);
                 if (summary != null)
                 {
                     UiSharedService.DrawOutlinedFont(summary, ImGuiColors.DalamudGrey, new Vector4(0, 0, 0, 255), 1);
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("Waiting: " + string.Join(", ", waitingNames));
                 }
             }
             catch
@@ -228,10 +241,17 @@ public class DownloadUi : WindowMediatorSubscriberBase
                         if (_configService.Current.TransferBarsShowText)
                         {
                             // Fork: once bytes have moved, keep showing progress while the next file group waits for a slot (no 'Waiting' flash between groups).
-                            var isActive = transferredBytes > 0 || transfer.Value.Any(c => c.Value.DownloadStatus is DownloadStatus.Downloading or DownloadStatus.Decompressing);
-                            var downloadText = isActive
-                                ? $"{UiSharedService.ByteToString(transferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(totalBytes)}"
-                                : "Waiting";
+                            var downloading = transfer.Value.Count(c => c.Value.DownloadStatus == DownloadStatus.Downloading);
+                            var decompressing = transfer.Value.Count(c => c.Value.DownloadStatus == DownloadStatus.Decompressing);
+                            var finalized = transfer.Value.Count(c => c.Value.DownloadStatus == DownloadStatus.Finalized);
+                            var totalFiles = transfer.Value.Sum(c => c.Value.TotalFiles);
+                            var doneFiles = transfer.Value.Sum(c => c.Value.TransferredFiles);
+                            var finalizing = DownloadFinalizeRules.ShowFinalizing(downloading, decompressing, finalized, totalFiles, transferredBytes, totalBytes);
+                            var isActive = transferredBytes > 0 || downloading > 0 || decompressing > 0 || finalized > 0;
+                            var bytesText = $"{UiSharedService.ByteToString(transferredBytes, addSuffix: false)}/{UiSharedService.ByteToString(totalBytes)}";
+                            var downloadText = !isActive
+                                ? "Waiting"
+                                : DownloadFinalizeRules.Label(finalizing, doneFiles, totalFiles, bytesText);
                             // Center the text actually drawn (textSize is the widest possible text, which left-shifts 'Waiting').
                             var drawnSize = ImGui.CalcTextSize(downloadText);
                             UiSharedService.DrawOutlinedFont(drawList, downloadText,
@@ -329,14 +349,14 @@ public class DownloadUi : WindowMediatorSubscriberBase
 
                 if (!_currentDownloads.IsEmpty) extra += (SpeedGraphHeight + 6f) * scale; // 1.15.5.1404 speed graph
 
-                var rows = ActiveRows(out var waitingCount);
+                var rows = ActiveRows(out var waitingCount, out var waitingNamesForSize);
                 foreach (var item in rows)
                 {
                     lines += 2;
                     width = Math.Max(width, ImGui.CalcTextSize($"{BatchName(item.Key)} [W:999/Q:999/P:999/D:999]").X);
                 }
 
-                if (WaitingSummaryText(waitingCount) is { } summaryText)
+                if (WaitingSummaryText(waitingCount, waitingNamesForSize) is { } summaryText)
                 {
                     lines += 1;
                     width = Math.Max(width, ImGui.CalcTextSize(summaryText).X);
@@ -492,11 +512,15 @@ public class DownloadUi : WindowMediatorSubscriberBase
     // started, so a player whose tier rises (priority list, friend, party) moves to the top on the next frame.
     private readonly ConcurrentDictionary<DownloadBatchInfo, long> _rowOrder = new();
     private long _rowSequence;
+    private readonly ConcurrentDictionary<DownloadBatchInfo, long> _rowStartTick = new(); // 1.15.6.427 (PFAF-28): when each row appeared
 
-    private List<KeyValuePair<DownloadBatchInfo, ConcurrentDictionary<string, FileDownloadStatus>>> ActiveRows(out int waiting)
+    private List<KeyValuePair<DownloadBatchInfo, ConcurrentDictionary<string, FileDownloadStatus>>> ActiveRows(out int waiting) => ActiveRows(out waiting, out _);
+
+    private List<KeyValuePair<DownloadBatchInfo, ConcurrentDictionary<string, FileDownloadStatus>>> ActiveRows(out int waiting, out List<string> waitingNames)
     {
         var rows = new List<KeyValuePair<DownloadBatchInfo, ConcurrentDictionary<string, FileDownloadStatus>>>();
         waiting = 0;
+        waitingNames = [];
         var cap = Math.Max(1, _configService.Current.ParallelDownloads);
         var sorted = _currentDownloads
             .Select(item => (Item: item, Tier: SafeTier(item.Key), Seq: _rowOrder.TryGetValue(item.Key, out var s) ? s : long.MaxValue))
@@ -507,11 +531,43 @@ public class DownloadUi : WindowMediatorSubscriberBase
             // Fork: a started transfer stays listed between file groups instead of dropping to '+N waiting' for a moment.
             var active = item.Value.Any(c => c.Value.DownloadStatus is DownloadStatus.Downloading or DownloadStatus.Decompressing)
                 || item.Value.Sum(c => c.Value.TransferredBytes) > 0;
-            if (active && rows.Count < cap) rows.Add(item);
-            else waiting++;
+            if (active && rows.Count < cap) { rows.Add(item); continue; }
+            // 1.15.6.427 (PFAF-28): a row that can never finish (no work, nothing queued for it) is dropped after about 120 s, and logged.
+            if (!active && IsStaleRow(item.Key, item.Value))
+            {
+                if (_currentDownloads.TryRemove(item.Key, out _))
+                {
+                    _rowOrder.TryRemove(item.Key, out _);
+                    _rowStartTick.TryRemove(item.Key, out _);
+                    _logger.LogInformation("Transfer overlay: dropped a stuck download row for {who} (no progress for over {s} s, nothing queued for it)",
+                        DownloadRowRules.LogWho(item.Key.Pair?.UserData.AliasOrUID, item.Key.DisplayType), (int)DownloadRowRules.StaleAfter.TotalSeconds);
+                    _logger.LogDebug("Transfer overlay: dropped a stuck download row for {who} ({name})",
+                        DownloadRowRules.LogWho(item.Key.Pair?.UserData.AliasOrUID, item.Key.DisplayType), BatchName(item.Key));
+                }
+                continue;
+            }
+            waiting++;
+            waitingNames.Add(BatchName(item.Key));
         }
 
         return rows;
+    }
+
+    private bool IsStaleRow(DownloadBatchInfo batch, ConcurrentDictionary<string, FileDownloadStatus> statuses)
+    {
+        try
+        {
+            if (!_rowStartTick.TryGetValue(batch, out var started)) return false;
+            var info = batch.Pair != null ? _priorityQueue.GetQueueInfo(batch.Pair) : (Waiting: 0, BestPosition: 0, Running: 0);
+            var values = statuses.Values.ToList();
+            return DownloadRowRules.IsStale(Environment.TickCount64 - started, values.Any(c => c.DownloadStatus is DownloadStatus.Downloading or DownloadStatus.Decompressing),
+                values.Sum(c => c.TransferredBytes), values.Count, values.Any(c => c.DownloadStatus != DownloadStatus.WaitingForSlot),
+                batch.Pair != null, info.Waiting, info.Running);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private int SafeTier(DownloadBatchInfo batch)
@@ -521,10 +577,10 @@ public class DownloadUi : WindowMediatorSubscriberBase
     }
 
     // "+N waiting"; null when nobody is waiting.
-    private string? WaitingSummaryText(int waiting)
+    private string? WaitingSummaryText(int waiting, IReadOnlyList<string>? names = null)
     {
         if (waiting <= 0) return null;
-        return $"+{waiting} waiting";
+        return DownloadRowRules.WaitingSummary(waiting, names ?? []); // 1.15.6.427 (PFAF-28): names the waiting batches
     }
 
     // The batch's DisplayName is the character name captured when the download started. It can still be empty then

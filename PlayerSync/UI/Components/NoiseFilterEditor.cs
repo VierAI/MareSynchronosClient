@@ -22,41 +22,58 @@ internal static class NoiseFilterEditor
         UiSharedService.ColorTextWrapped("Sound files whose name contains a whitelisted word (for example the default \"bpmloop\") play even" +
             " from players whose sounds you muted. Only a full pause, or the player turning their sounds off for you, stops them.", ImGuiColors.DalamudGrey);
         DrawList(ui, idPrefix + "black", "Blacklist (red highlight)", ImGuiColors.DalamudRed, cfg.NoisesBlacklist, false);
-        if (!cfg.NoisesAutoMuteBlacklisted) // 1.15.6.206; 1.15.6.217: warning color and a one-click button
+        // 1.15.6.440 (V2): blacklisted sound removal (default on) is separate from opt-in whole-player muting (default off).
+        if (!cfg.NoisesAutoMuteBlacklisted)
         {
-            UiSharedService.ColorTextWrapped("Auto-mute is off: blacklisted sounds still play and are only highlighted.", ImGuiColors.DalamudOrange);
-            if (ImGui.SmallButton("Turn on auto-mute##" + idPrefix + "automuteon"))
+            UiSharedService.ColorTextWrapped("Blacklisted sound removal is off: blacklisted sounds still play and are only highlighted.", ImGuiColors.DalamudOrange);
+            if (ImGui.SmallButton("Turn on sound removal##" + idPrefix + "automuteon"))
             {
                 cfg.NoisesAutoMuteBlacklisted = true;
                 VierAIConfigStore.MarkDirty();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Same as the \"Auto-mute players playing blacklisted sounds\" box below: blacklisted sound files are not applied" +
-                    Environment.NewLine + "(silent from the first play) and players playing one are muted. Whitelisted sounds still play.");
+                ImGui.SetTooltip("Same as \"Remove blacklisted sounds\" below: blacklisted sound files are not applied (silent from the first play)" +
+                    Environment.NewLine + "and other blacklisted paths are silenced. Players are not muted; whitelisted sounds still play.");
         }
-        else // 1.15.6.218: on (the default): a quiet note instead of the warning
-            ImGui.TextColored(ImGuiColors.DalamudGrey, "Blacklisted sounds are blocked (auto-mute on). Whitelisted sounds still play.");
+        else if (cfg.NoisesMutePlayerOnBlacklisted)
+            ImGui.TextColored(ImGuiColors.DalamudGrey, "Blacklisted sounds are removed and players playing them are auto-muted (opt-in). Whitelisted sounds still play.");
+        else
+            ImGui.TextColored(ImGuiColors.DalamudGrey, "Blacklisted sounds are removed (players are not muted). Whitelisted sounds still play.");
 
-        var autoMute = cfg.NoisesAutoMuteBlacklisted;
-        if (ImGui.Checkbox("Auto-mute players playing blacklisted sounds##" + idPrefix, ref autoMute))
+        var removeBlacklisted = cfg.NoisesAutoMuteBlacklisted;
+        if (ImGui.Checkbox("Remove blacklisted sounds##" + idPrefix, ref removeBlacklisted))
         {
-            cfg.NoisesAutoMuteBlacklisted = autoMute;
+            cfg.NoisesAutoMuteBlacklisted = removeBlacklisted;
             VierAIConfigStore.MarkDirty();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Silences every blacklisted sound file (file name contains a blacklisted word) of every player before it plays:" +
+            ImGui.SetTooltip("On by default. Removes and silences every blacklisted sound file (file name contains a blacklisted word) before it plays," +
+                Environment.NewLine + "without muting the player:" +
                 Environment.NewLine + "their synced blacklisted sound files are not applied at all (silent from the first play), and other blacklisted" +
                 Environment.NewLine + "paths are redirected to silence in their sync collection; their other sounds keep playing. A game sound path" +
                 Environment.NewLine + "never seen before (not in their synced data or animations) can still be heard the first time; it is silent after that." +
-                Environment.NewLine + "Off: the blacklist only highlights (red) and nothing is muted. A word is added when you press Enter or click Add." +
-                Environment.NewLine +
-                Environment.NewLine + "Also mutes a player (the same per-player mute as clicking their speaker) when a sound whose file name contains a" +
-                Environment.NewLine + "blacklisted word loads for them. The mute lifts by itself once no blacklisted sound came from them for" +
-                Environment.NewLine + "20 seconds and their emote loop has ended; a blacklisted sound after that mutes them again." +
-                Environment.NewLine + "Mutes you set yourself are never lifted." +
+                Environment.NewLine + "Off: the blacklist only highlights (red) and nothing is removed. A word is added when you press Enter or click Add." +
                 Environment.NewLine +
                 Environment.NewLine + "Unmuting a player by hand (from any window) turns the blacklist off for that player until the plugin" +
-                Environment.NewLine + "reloads: they are not auto-muted again and their blacklisted sounds play normally.");
+                Environment.NewLine + "reloads so their blacklisted sounds play normally.");
+
+        // 1.15.6.440 (V2): separate opt-in whole-player server-side mute (off by default, requires Remove blacklisted sounds).
+        using (ImRaii.PushIndent())
+        using (ImRaii.Disabled(!cfg.NoisesAutoMuteBlacklisted))
+        {
+            var mutePlayer = cfg.NoisesMutePlayerOnBlacklisted;
+            if (ImGui.Checkbox("Also mute the whole player (server-side) when a blacklisted sound plays##" + idPrefix + "muteplayer", ref mutePlayer))
+            {
+                cfg.NoisesMutePlayerOnBlacklisted = mutePlayer;
+                VierAIConfigStore.MarkDirty();
+            }
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip("Off by default (opt-in). Requires \"Remove blacklisted sounds\" above." +
+                    Environment.NewLine + "When enabled, also mutes the whole player (server-side, the same per-player sound mute as clicking their speaker)" +
+                    Environment.NewLine + "if a blacklisted sound loads for them. The mute lifts by itself once no blacklisted sound came from them for" +
+                    Environment.NewLine + "20 seconds and their emote loop has ended; a blacklisted sound after that mutes them again." +
+                    Environment.NewLine + "Mutes you set yourself are never lifted. Unmuting a player by hand stops auto-muting them until the plugin reloads.");
+        }
 
         var autoUnmute = cfg.NoisesAutoUnmuteWhitelisted; // 1.15.6.204
         if (ImGui.Checkbox("Auto-unmute when a muted player plays a whitelisted sound##" + idPrefix, ref autoUnmute))
@@ -69,6 +86,22 @@ internal static class NoiseFilterEditor
                 Environment.NewLine + "a whitelisted sound, ALL their sounds are turned back on once. It never mutes them again. A blacklisted sound from" +
                 Environment.NewLine + "them in the last 15 seconds, or a blacklist auto-mute still in place, blocks it. Does not work for paused players," +
                 Environment.NewLine + "or when they turned their sounds off for you themselves.");
+
+        // 1.15.6.424: sub-option of the auto-unmute: download priority for players whose data holds a whitelisted sound (a DJ's tracks).
+        using (ImRaii.PushIndent())
+        {
+            var prioritize = cfg.NoisesPrioritizeWhitelistedSound;
+            if (ImGui.Checkbox("Prioritize players playing a whitelisted sound##" + idPrefix, ref prioritize))
+            {
+                cfg.NoisesPrioritizeWhitelistedSound = prioritize;
+                VierAIConfigStore.MarkDirty();
+                MareSynchronos.WebAPI.Files.DownloadPriorityQueue.Instance?.Retier("the whitelisted sound priority option changing");
+                MareSynchronos.Services.PSyncCrowd.RequestBudgetEvaluation();
+            }
+            ui.DrawHelpText("Whitelist DJ tracks and ensure DJs load fast." + Environment.NewLine +
+                "Players whose data holds a whitelisted sound get their sound files downloaded first (the top priority tier) until their data no longer has one; their other files keep their normal place." +
+                Environment.NewLine + "Priority only: it never changes who is muted.");
+        }
 
         if (ImGui.Button("Reset lists##" + idPrefix))
         {

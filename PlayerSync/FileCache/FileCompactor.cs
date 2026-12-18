@@ -2,9 +2,13 @@ using MareSynchronos.MareConfiguration;
 using MareSynchronos.Services;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace MareSynchronos.FileCache;
+
+/// <summary>1.15.6.440: result of a finalized cache write (actual written timestamp for dedupe joiners, plus stage timings).</summary>
+public readonly record struct CacheWriteResult(DateTime LastWriteUtc, double QueueWaitMs, double WriteMs);
 
 public sealed class FileCompactor : IDisposable
 {
@@ -31,6 +35,13 @@ public sealed class FileCompactor : IDisposable
     private readonly MareConfigService _mareConfigService;
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly BackgroundDiskWorker _disk;
+    // 1.15.6.437: finalize cache writes (PC only; null = the single disk thread, Wine/Mac). See DownloadFinalizeRules.WriteWorkers.
+    private readonly MareSynchronos.WebAPI.Files.FinalizeWritePool? _writePool;
+    // 1.15.6.439: deduplicates concurrent writes to the same normalized cache path (e.g. same hash from two batches).
+    private readonly MareSynchronos.WebAPI.Files.InFlightWrites _inFlightWrites = new();
+    // 1.15.6.440: 60 s finalize stage timing summary (bounded ring; logs at Information only when files were finalized).
+    private readonly MareSynchronos.WebAPI.Files.FinalizeStageStats _finalizeStageStats = new();
+    private readonly Timer _finalizeSummaryTimer;
 
     public FileCompactor(ILogger<FileCompactor> logger, MareConfigService mareConfigService, DalamudUtilService dalamudUtilService, BackgroundDiskWorker disk)
     {
@@ -39,18 +50,50 @@ public sealed class FileCompactor : IDisposable
         _mareConfigService = mareConfigService;
         _dalamudUtilService = dalamudUtilService;
         _disk = disk;
+        var writeWorkers = MareSynchronos.WebAPI.Files.DownloadFinalizeRules.WriteWorkers(dalamudUtilService.IsWine);
+        if (writeWorkers > 1)
+        {
+            // 1.15.6.440: finalize cache writes run in normal thread mode at normal I/O priority (no EnterBackgroundIo/LeaveBackgroundIo hooks).
+            _writePool = new MareSynchronos.WebAPI.Files.FinalizeWritePool(writeWorkers, "PlayerSync Cache Write");
+            _logger.LogInformation("Finalize cache writes use {n} write workers", writeWorkers);
+        }
         _efInfo = new WOF_FILE_COMPRESSION_INFO_V1
         {
             Algorithm = CompressionAlgorithm.XPRESS8K,
             Flags = 0
         };
         _deferredTimer = new Timer(_ => ProcessDeferredCompaction(), null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        _finalizeSummaryTimer = new Timer(_ => FlushFinalizeStageSummary(force: false), null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
     }
 
     public void Dispose()
     {
         _deferredTimer.Dispose();
+        _finalizeSummaryTimer.Dispose();
+        FlushFinalizeStageSummary(force: true);
         _deferredCompaction.Clear();
+        _writePool?.Dispose();
+    }
+
+    // 1.15.6.440: record one finalized file's stage timings and emit a 60 s Information summary if due (no names or paths).
+    public void RecordFinalizeTimings(MareSynchronos.WebAPI.Files.FinalizeStageSample sample)
+    {
+        _finalizeStageStats.Record(sample);
+        FlushFinalizeStageSummary(force: false);
+    }
+
+    private void FlushFinalizeStageSummary(bool force)
+    {
+        if (_finalizeStageStats.TryTakeSummary(force) is not { } s) return;
+        // 1.15.6.441: extend 60 s Information summary with per-tier count and p50/p90 total finalize wait, keeping overall numbers.
+        _logger.LogInformation(
+            "Finalize timings (60s): {count} file(s) | budget p50={b50:0.0} p90={b90:0.0} max={bMax:0.0}ms | gate p50={g50:0.0} p90={g90:0.0} max={gMax:0.0}ms | write-queue p50={q50:0.0} p90={q90:0.0} max={qMax:0.0}ms | write p50={w50:0.0} p90={w90:0.0} max={wMax:0.0}ms | tiers: {tiers}",
+            s.Count,
+            s.BudgetWait.P50, s.BudgetWait.P90, s.BudgetWait.Max,
+            s.GateWait.P50, s.GateWait.P90, s.GateWait.Max,
+            s.WriteQueueWait.P50, s.WriteQueueWait.P90, s.WriteQueueWait.Max,
+            s.Write.P50, s.Write.P90, s.Write.Max,
+            s.FormatPerTier());
     }
 
     private void ProcessDeferredCompaction()
@@ -197,14 +240,66 @@ public sealed class FileCompactor : IDisposable
         return _disk.RunAsync(() => WriteAllBytes(filePath, decompressedFile), token);
     }
 
-    /// <summary>1225: write plus the file times in one go on the disk thread (see LowPriorityFile.WriteAllBytesWithTimes).</summary>
-    public Task WriteAllBytesWithTimesAsync(string filePath, byte[] decompressedFile, DateTime creationUtc, DateTime lastAccessUtc, DateTime lastWriteUtc, CancellationToken token)
+    /// <summary>1225: write plus the file times in one go on the disk thread (see LowPriorityFile.WriteAllBytesWithTimes).
+    /// 1.15.6.440 (A2): returns the actual written LastWriteUtc (propagated from leader to dedupe joiners) plus queue/write timings.</summary>
+    public async Task<CacheWriteResult> WriteAllBytesWithTimesAsync(string filePath, byte[] decompressedFile, DateTime creationUtc, DateTime lastAccessUtc, DateTime lastWriteUtc, CancellationToken token, int tier = MareSynchronos.WebAPI.Files.PriorityTiers.Everyone)
     {
-        return _disk.RunAsync(() =>
+        var key = NormalizeWriteKey(filePath);
+        var waitStartTs = Stopwatch.GetTimestamp();
+        bool ranAsLeader = false;
+        double leaderQueueMs = 0;
+        double leaderWriteMs = 0;
+
+        if (_writePool != null)
         {
+            // 1.15.6.437: the write pool (never a cancellation token: the bytes are already in, see FileDownloadManager).
+            // 1.15.6.439: tier-ordered pool + same-path write dedupe (with tier promotion when a higher-tier caller joins).
+            _disk.BeginExternalWrite();
+            try
+            {
+                var actualLastWriteUtc = await _inFlightWrites.RunAsync(key, slot =>
+                {
+                    ranAsLeader = true;
+                    var enqueueTs = Stopwatch.GetTimestamp();
+                    var task = _writePool.RunAsync(() =>
+                    {
+                        var execStartTs = Stopwatch.GetTimestamp();
+                        leaderQueueMs = Stopwatch.GetElapsedTime(enqueueTs, execStartTs).TotalMilliseconds;
+                        LowPriorityFile.WriteAllBytesWithTimes(filePath, decompressedFile, creationUtc, lastAccessUtc, lastWriteUtc);
+                        QueueCompaction(filePath);
+                        leaderWriteMs = Stopwatch.GetElapsedTime(execStartTs, Stopwatch.GetTimestamp()).TotalMilliseconds;
+                        return lastWriteUtc;
+                    }, tier, out var promoter);
+                    slot.Attach(promoter);
+                    return task;
+                }, tier, CancellationToken.None).ConfigureAwait(false);
+                var queueMs = ranAsLeader ? leaderQueueMs : Stopwatch.GetElapsedTime(waitStartTs, Stopwatch.GetTimestamp()).TotalMilliseconds;
+                return new CacheWriteResult(actualLastWriteUtc, queueMs, ranAsLeader ? leaderWriteMs : 0.0);
+            }
+            finally
+            {
+                _disk.EndExternalWrite();
+            }
+        }
+
+        var wineLastWriteUtc = await _inFlightWrites.RunAsync(key, () => _disk.RunAsync(() =>
+        {
+            ranAsLeader = true;
+            var execStartTs = Stopwatch.GetTimestamp();
+            leaderQueueMs = Stopwatch.GetElapsedTime(waitStartTs, execStartTs).TotalMilliseconds;
             LowPriorityFile.WriteAllBytesWithTimes(filePath, decompressedFile, creationUtc, lastAccessUtc, lastWriteUtc);
             QueueCompaction(filePath);
-        }, token);
+            leaderWriteMs = Stopwatch.GetElapsedTime(execStartTs, Stopwatch.GetTimestamp()).TotalMilliseconds;
+            return lastWriteUtc;
+        }, token), token).ConfigureAwait(false);
+        var wineQueueMs = ranAsLeader ? leaderQueueMs : Stopwatch.GetElapsedTime(waitStartTs, Stopwatch.GetTimestamp()).TotalMilliseconds;
+        return new CacheWriteResult(wineLastWriteUtc, wineQueueMs, ranAsLeader ? leaderWriteMs : 0.0);
+    }
+
+    private static string NormalizeWriteKey(string filePath)
+    {
+        try { return Path.GetFullPath(filePath); }
+        catch { return filePath; }
     }
 
     private void QueueCompaction(string filePath)

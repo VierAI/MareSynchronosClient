@@ -3,6 +3,7 @@ using MareSynchronos.PlayerData.Pairs;
 using MareSynchronos.Services;
 using MareSynchronos.Services.TextureCap;
 using MareSynchronos.Services.Usage;
+using MareSynchronos.WebAPI.Files;
 using MareSynchronos.Utils;
 
 var failed = 0;
@@ -444,7 +445,7 @@ void Expect(bool condition, string name)
         var ap = text.Substring(applyStart);
         Expect(bg.IndexOf("File.Delete(path)", StringComparison.Ordinal) is var a1 && a1 > 0 && a1 < bg.IndexOf("RemoveFileCacheEntity(entry", StringComparison.Ordinal), "background eviction deletes before removing the entry");
         Expect(ap.IndexOf("File.Delete(entry.ResolvedFilepath)", StringComparison.Ordinal) is var a2 && a2 > 0 && a2 < ap.IndexOf("RemoveFileCacheEntity(entry", StringComparison.Ordinal), "apply eviction deletes before removing the entry");
-        Expect(bg.Contains("PSyncRequestReapplyAfterEviction(hash)") && text.Contains("new ReapplyCachedPairDataMessage(Pair, Force: true)"), "background eviction requests one cached reapply");
+        Expect(bg.Contains("PSyncRequestReapplyAfterEviction(hash)") && text.Contains("new ReapplyCachedPairDataMessage(Pair, Force: true, Caller: \"FileEviction\")"), "background eviction requests one cached reapply");
     }
 }
 
@@ -880,7 +881,7 @@ string? FindSource(params string[] parts)
     Expect(toTicket.TakeRedraw() && !toTicket.TakeRedraw() && !toTicket.TakeRedraw(), "no double redraw: the fallback redraw is taken once per wait");
     Expect(!v.Observe(101, "sound/bpmloop.scd", @"D:\cache\eeee5555.scd"), "a late load after the timeout does nothing");
     Expect(!v.HasArmed, "the timed-out wait is disarmed");
-    Expect(SoundOnlyRefreshRule.VerifyTimeoutMs == 3000, "the watchdog waits about 3 s");
+    Expect(SoundOnlyRefreshRule.VerifyTimeoutMs == 8000, "the watchdog waits 8 s (raised from 3 s in 1.15.6.443)");
 
     // a newer apply supersedes (no redraw from the old wait)
     var first = v.Arm(101, expected);
@@ -923,7 +924,8 @@ string? FindSource(params string[] parts)
         Expect(System.Text.RegularExpressions.Regex.IsMatch(t, @"#if PSYNC_INTERNAL\s*\n(?:(?!#endif)[\s\S])*partial void PSyncRedrawDiagVerify\([^)]*\)\s*\{"), "the watchdog log body is inside #if PSYNC_INTERNAL");
         Expect(t.Contains("RedrawDiag soundonly-verify {result}") && t.Contains("obj={obj}"), "the watchdog line is tagged and has the object index");
         var redrawCalls = System.Text.RegularExpressions.Regex.Matches(t, @"Pair\.ReapplyCachedData\(forced: true\)").Count;
-        Expect(redrawCalls == 1 && t.Contains("SoundOnlyRefreshRule.ShouldRedraw(result, poseSkipped) && ticket.TakeRedraw()"), "the watchdog redraws only on its own timeout, once");
+        // 1.15.6.427 (PFAF-27): the second call is the settle re-check (a sound-only apply whose emote is no longer looping redraws once, never both)
+        Expect(redrawCalls == 2 && t.Contains("SoundOnlyRefreshRule.ShouldRedraw(result, poseSkipped) && ticket.TakeRedraw()"), "the watchdog redraws only on its own timeout, once (plus the settle re-check)");
         var arm = t.IndexOf("SoundOnlyVerifier.Shared.Arm(", StringComparison.Ordinal);
         var stop = t.IndexOf("EmoteSoundRestart.TryStopLoopingEmote(", StringComparison.Ordinal);
         Expect(arm > 0 && stop > arm, "the watchdog is armed before the emote restart");
@@ -1171,18 +1173,18 @@ string? FindSource(params string[] parts)
         var t = File.ReadAllText(fork);
         Expect(t.Contains("PairSoundRouter.HasHandler(contentId)") && t.Contains("soundsMuted, hasSoundHandler)"), "L-1: the arm site checks the sound handler");
         var verify = t.IndexOf("private async Task PSyncSoundOnlyVerifyAsync(", StringComparison.Ordinal);
-        var check = t.IndexOf("if (_psyncDisposed) return;", verify < 0 ? 0 : verify, StringComparison.Ordinal);
+        var check = t.IndexOf("if (_psyncDisposed || !Pair.HasCachedData) return;", verify < 0 ? 0 : verify, StringComparison.Ordinal);
         var reapply = t.IndexOf("Pair.ReapplyCachedData(forced: true);", verify < 0 ? 0 : verify, StringComparison.Ordinal);
-        Expect(verify > 0 && check > verify && reapply > check, "L-2: the disposed check comes right before the reapply");
+        Expect(verify > 0 && check > verify && reapply > check, "L-2: the disposed (and cached-data) check comes right before the reapply");
         // info: skippedForPose wiring and the debounce bypass
-        Expect(t.Contains("var skippedForPose = poseSkipped;") && t.Contains("PSyncSoundOnlyVerifyAsync(applicationId, verifyTicket, skippedForPose)"),
+        Expect(t.Contains("var skippedForPose = poseSkipped;") && t.Contains("PSyncSoundOnlyVerifyAsync(applicationId, verifyTicket, skippedForPose, modeBefore)"),
             "info: the pose-skipped flag captured after the restart is what the watchdog gets");
         var poseOr = t.IndexOf("poseSkipped |= playSkipped;", StringComparison.Ordinal);
         var capture = t.IndexOf("var skippedForPose = poseSkipped;", StringComparison.Ordinal);
         Expect(poseOr > 0 && capture > poseOr, "info: both pose guards are counted before the capture");
         var bypass = t.IndexOf("Interlocked.Exchange(ref _forkBypassDebounceOnce, 1);", verify < 0 ? 0 : verify, StringComparison.Ordinal);
-        Expect(bypass > verify && reapply > bypass && t.IndexOf("Interlocked.Exchange(ref _redrawOnNextApplication, 1);", bypass, StringComparison.Ordinal) < reapply,
-            "info: the watchdog redraw bypasses the debounce and asks for a redraw before reapplying");
+        Expect(bypass > verify && reapply > bypass && t.IndexOf("Interlocked.Exchange(ref _psyncReapplyRedrawOnce, 1);", bypass, StringComparison.Ordinal) < reapply,
+            "info: the watchdog redraw bypasses the debounce and asks for a reapply-scoped redraw before reapplying");
         Expect(t.Contains("if (Interlocked.Exchange(ref _forkBypassDebounceOnce, 0) == 1) return false;"), "info: the debounce bypass is taken once");
     }
 }
@@ -1309,7 +1311,7 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
         var t = File.ReadAllText(classifier);
         Expect(t.Contains("TextureCapTiers.ApplyClamp(cap, clampOn, clampPx)"), "classification uses the tested combine rule (tiers win when lower; 421 clamp size)");
         Expect(t.Contains("var cap = cfg.TextureCapEnabled ? CapFor(largest, cfg) : 0;"), "tiers are not applied when the size cap is off");
-        Expect(t.Contains("TextureCapTiers.ClampReason(clampPx), Clamp: true)") && t.Contains("if (clampOn)"), "unattached received textures are still clamped; protected maps are not");
+        Expect(t.Contains("TextureCapTiers.ClampReason(clampPx), Clamp: true, Part: part)") && t.Contains("if (clampOn)"), "unattached received textures are still clamped; protected maps are not");
     }
     if (cache != null)
     {
@@ -1322,7 +1324,7 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     {
         var t = File.ReadAllText(handler);
         var calls = System.Text.RegularExpressions.Regex.Matches(t, @"TextureCapService\.Instance\?\.ApplyCaps\(");
-        Expect(calls.Count == 1 && t.Contains("ApplyCaps(Pair.UserData, moddedPathsData)"),
+        Expect(calls.Count == 1 && t.Contains("ApplyCaps(Pair.UserData, moddedPathsData, dataApplication.UpdateModdedPaths)"),
             "the cap and the 4K clamp only run on a pair's received files, never the local player's own files");
     }
 }
@@ -1664,10 +1666,10 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     if (classifierSrc != null)
     {
         var t = File.ReadAllText(classifierSrc);
-        Expect(t.Contains("var protectedPath = paths.Exists(IsProtected);") && t.Contains("var blockedCap = (!protectedPath && clampOn) ? clampPx : 0;"),
+        Expect(t.Contains("var protectedPath = paths.Exists(IsProtected);") && t.Contains("var blockedCap = (!protectedPath && clampOn && scopeAllows) ? clampPx : 0;"),
             "416 I-1: an unowned protected texture (index/ID, VFX/UI, shared) never gets the 4K clamp");
         var i = t.IndexOf("if (paths.Exists(IsProtected))", StringComparison.Ordinal);
-        Expect(i > 0 && t.IndexOf("result.Add(new TextureDecision(hash, group.Key, clampPx, 0, false, TextureCapTiers.ClampReason(clampPx), Clamp: true));", i, StringComparison.Ordinal) > i
+        Expect(i > 0 && t.IndexOf("result.Add(new TextureDecision(hash, group.Key, clampPx, 0, false, TextureCapTiers.ClampReason(clampPx), Clamp: true, Part: part));", i, StringComparison.Ordinal) > i
             && t.Substring(i, 220).Contains("index/ID, VFX/UI or shared texture") && t.Substring(i, 220).Contains("continue;"),
             "416 I-1: an unreferenced protected .tex is skipped before the 4K clamp decision is added");
     }
@@ -1810,10 +1812,12 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
         Expect(t.Contains("TextureCapTiers.ApplyEyeMax(cap, eye, cfg.TextureCapEnabled, cfg.TextureCapEyeFloorPx)"),
             "419: classification uses the tested eye-max rule (tiers never shrink eyes)");
         Expect(!t.Contains("cap < cfg.TextureCapEyeFloorPx) cap = cfg.TextureCapEyeFloorPx"), "419: the old eye-floor raise is gone");
-        Expect(t.Contains("return ClassifyClampOnly(map, clampPx, ct);") && t.Contains("if (!isProtected) headerRead = TexMipTrimmer.TryReadHeader(group.Key, out header);")
+        // 1.15.6.426: clamp-only still decides by the .tex header, but walks models/materials first (cached) so Gear only can tell
+        // body textures at mod paths.
+        Expect(t.Contains("return ClassifyClampOnly(map, clampPx, scope, texPart, ct);") && t.Contains("if (!isProtected) headerRead = TexMipTrimmer.TryReadHeader(group.Key, out header);")
             && t.Contains("!cfg.TextureCapEnabled && clampOn"),
-            "416 L-2: when only the 4K clamp is on, Classify skips models/materials and checks the .tex header first");
-        Expect(t.Contains("if (!cfg.TextureCapEnabled)") && t.Contains("return [];"), "419: with both options off, Classify does no work");
+            "416 L-2 / 426: when only the clamp is on, Classify decides by the .tex header (models/materials only give the part)");
+        Expect(t.Contains("if (!cfg.TextureCapEnabled && !clampOn)") && t.Contains("return [];"), "419: with both options off, Classify does no work");
     }
     if (cache419 != null)
     {
@@ -1825,10 +1829,11 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     if (svc419 != null)
     {
         var t = File.ReadAllText(svc419);
-        Expect(t.Contains("public void NotifySettingsChanged()") && t.Contains("_decisions.Clear();") && t.Contains("new TextureCapReadyMessage(uid)"),
-            "416 I-2: changing settings drops the last cap snapshot and asks visible pairs to reapply once");
+        Expect(t.Contains("public void NotifySettingsChanged()") && t.Contains("_decisions.Clear();") && t.Contains("_fromSettings[uid] = 0;")
+            && t.Contains("PublishReady(uid, gear: true, body: true, fromSettings: true);"),
+            "416 I-2 / 426: changing settings drops the last cap snapshot and re-queues each pair (one in-place refresh when caps change)");
         // 1.15.6.421 (419 L-1): replaced by the applied-vs-wanted comparison, which covers loosened caps too
-        Expect(t.Contains("if (TextureCapTiers.NeedsReapply(applied, caps, made))"),
+        Expect(t.Contains("if (TextureCapTiers.NeedsReapply(applied, wanted, made))"),
             "416 I-2: a job that loosened caps also triggers one reapply, even when no new copy was made");
         Expect(t.Contains("Cache.TryGet(hash, choice.Cap, out var smallPath, out var smallSize, choice.Eye, choice.Clamp)"),
             "419: ApplyCaps looks up eye-capped copies with the eye key");
@@ -2146,7 +2151,7 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
         Expect(t.Contains("public static bool IsProtected(string texGamePath) => TextureCapTiers.IsProtected(texGamePath);") && t.Contains("var isProtected = paths.Exists(IsProtected);")
             && t.Contains("TextureCapTiers.ClampOnlyDecision(isProtected, headerRead, header.Width, header.Height, clampPx)"),
             "421 (419 I-1): clamp-only uses the tested decision with the protected skip");
-        Expect(t.Contains("var blockedCap = (!protectedPath && clampOn) ? clampPx : 0;"), "421: unowned textures get the clamp size unless protected");
+        Expect(t.Contains("var blockedCap = (!protectedPath && clampOn && scopeAllows) ? clampPx : 0;"), "421: unowned textures get the clamp size unless protected");
     }
     if (cache != null)
     {
@@ -2158,12 +2163,12 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     if (svc != null)
     {
         var t = File.ReadAllText(svc);
-        Expect(t.Contains("TextureCapTiers.NeedsReapply(applied, caps, made)") && !t.Contains("var loosened"), "421 (419 L-1): Process reapplies by comparing with what was applied");
-        Expect(t.Contains("_applied[user.UID] = new(StringComparer.OrdinalIgnoreCase);") && t.Contains("_applied[user.UID] = decisions;"), "421 (419 L-1): every apply records the caps it used");
+        Expect(t.Contains("TextureCapTiers.NeedsReapply(applied, wanted, made)") && !t.Contains("var loosened"), "421 (419 L-1): Process reapplies by comparing with what was applied");
+        Expect(t.Contains("if (!commit) return result;") && t.Contains("_applied[user.UID] = applied;"), "421 (419 L-1) / 426: every apply that sets the files mod records the caps it really used");
         var n = t.Substring(t.IndexOf("public void NotifySettingsChanged()", StringComparison.Ordinal));
         n = n.Substring(0, n.IndexOf("private void WorkerLoop()", StringComparison.Ordinal));
-        Expect(n.Contains("_decisions.Clear();") && n.Contains("_swapped.Clear();") && n.Contains("_mediator.Publish(new TextureCapReadyMessage(uid));"),
-            "421 (419 I-1): NotifySettingsChanged clears the snapshot and the swapped sizes and asks visible pairs to reapply");
+        Expect(n.Contains("_decisions.Clear();") && n.Contains("_swapped.Clear();") && n.Contains("Enqueue(uid, _live.GetPresent(uid)?.Name ?? uid, map);"),
+            "421 (419 I-1) / 426 / 442: NotifySettingsChanged clears the snapshot and the swapped sizes and re-queues each known pair");
         Expect(t.Contains("Cache.EvictAtStartup(DateTime.UtcNow)") && t.IndexOf("Cache.EvictAtStartup", StringComparison.Ordinal) < t.IndexOf("new Thread(WorkerLoop)", StringComparison.Ordinal),
             "421 (419 L-3): eviction runs at startup before the workers start");
     }
@@ -2225,6 +2230,11 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     Expect(ft.Contains("_forkAppliedReceivedHash = receivedHash;") && ft.Contains("SoundOnlyRefreshRule.AppliedBaseline(cached, cached?.DataHash.Value, applied, appliedReceivedHash,")
         && !ft.Contains("cached.DataHash.Value, applied.DataHash.Value"),
         "422 (421 F-1): the handler stores the received hash and compares the cached hash with it");
+    // 1.15.6.424 (422 audit I-1): the expression itself is pinned: the hash is the RECEIVED data's hash, falling back to the applied copy's
+    Expect(ft.Contains("var receivedHash = applied == null ? null : (received ?? applied).DataHash.Value;") && !ft.Contains("var receivedHash = applied == null ? null : applied.DataHash.Value;"),
+        "424 (422 I-1): ForkSetApplied stores (received ?? applied).DataHash, not the applied copy's hash (that restores the 421 muted-DJ redraw)");
+    var gi = ft.IndexOf("private CharacterData? ForkAppliedBaseline(", StringComparison.Ordinal);
+    Expect(gi > 0 && ft.Substring(gi, Math.Min(700, ft.Length - gi)).Contains("appliedReceivedHash"), "424 (422 I-1): the baseline compares against the stored received hash");
     Expect(ht.Contains("ForkSetApplied(dataApplication.CharacterData, dataApplication.ReceivedData);") && ht.Contains("ForkSetApplied(charaData, dataApplication.ReceivedData);")
         && ht.Contains("SetPairCharacterData(dataApplication.ReceivedData ?? charaData);") && ht.Contains("ForkSetApplied(null, null);"),
         "422 (421 F-1): every apply path passes the received data next to the applied copy");
@@ -2256,10 +2266,20 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
         Expect(SoundOnlyRefreshRule.FilterChanged(true, "sig-muted", "sig-unmuted") && !SoundOnlyRefreshRule.IsNetSoundRemoval(new[] { new[] { "vfx/x.avfx" }.AsEnumerable() }, new[] { new[] { "sound/a.scd", "vfx/x.avfx" }.AsEnumerable() }),
             $"423: with skip {(skip ? "on" : "off")} the queued unmute is a filter change (forced redraw), not a sound-only skip");
     var g = new ReapplyAfterCurrent();
-    Expect(!g.TryTake(out _) && !g.Pending, "423: nothing queued, nothing to run");
+    Expect(!g.TryTake(out _, out _) && !g.Pending, "423: nothing queued, nothing to run");
     g.Queue(false); g.Queue(true); g.Queue(false);
-    Expect(g.TryTake(out var gu) && gu && !g.TryTake(out _), "423: queued requests collapse into one run and keep 'by user'");
-    g.Queue(true); g.Clear(); Expect(!g.TryTake(out _), "423: Clear drops a queued run");
+    Expect(g.TryTake(out var gu, out var gf) && gu && gf && !g.TryTake(out _, out _), "423: queued requests collapse into one run and keep 'by user'");
+    // 1.15.6.424 (423 audit I-1): the by-user flag does not leak into the next batch
+    g.Queue(true); g.TryTake(out _, out _); g.Queue(false); 
+    Expect(g.TryTake(out var gu2, out _) && !gu2, "424 (423 I-1): queue(by user), take, queue(not by user), take -> not by user");
+    // 1.15.6.424 (423 audit I-3): the requested force is OR-ed, not always forced
+    g.Queue(false, force: false);
+    Expect(g.TryTake(out _, out var f1) && !f1, "424 (423 I-3): a non-forced request stays non-forced when it runs");
+    g.Queue(false, force: false); g.Queue(false, force: true); g.Queue(false, force: false);
+    Expect(g.TryTake(out _, out var f2) && f2, "424 (423 I-3): one forced request among collapsed ones makes the run forced");
+    g.Queue(true, force: true); g.TryTake(out _, out _); g.Queue(false, force: false);
+    Expect(g.TryTake(out _, out var f3) && !f3, "424 (423 I-3): the force flag is reset after a take");
+    Expect(!typeof(ReapplyAfterCurrent).GetMethods().Any(mi => mi.Name == "Clear"), "424 (423 I-4): the unused Clear() is gone");
 
     var hs = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
     var ms = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationManager.cs");
@@ -2267,15 +2287,43 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     var us = FindSource("PlayerSync", "Services", "UnmuteSoundRestore.cs");
     var h = hs != null ? File.ReadAllText(hs) : ""; var m = ms != null ? File.ReadAllText(ms) : ""; var p = ps != null ? File.ReadAllText(ps) : ""; var u = us != null ? File.ReadAllText(us) : "";
     var end = h.IndexOf("public void EndDataApplcation(Guid appId)", StringComparison.Ordinal);
-    Expect(end > 0 && h.IndexOf("runQueued = _psyncReapplyAfterCurrent.TryTake(out queuedByUser);", end, StringComparison.Ordinal) > end
-        && h.Contains("if (runQueued) PSyncRunQueuedReapply(queuedByUser);") && h.Contains("if (byUser) ForkBypassDebounceOnce();")
-        && h.Contains("Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: true));"),
-        "423: ending an application runs the queued reapply once, forced, with the user flags set again");
-    Expect(m.Contains("if (pair.QueueReapplyIfBusy())") && !m.Contains("another application is already running!\",\n                        applicationBase, pair.PairUIDName);\n\n                    break;"),
-        "423: a cached reapply refused by a running application is queued, not dropped");
+    Expect(end > 0 && h.IndexOf("runQueued = _psyncReapplyAfterCurrent.TryTake(out queuedByUser, out queuedForce, out queuedLight, out queuedCapRefresh);", end, StringComparison.Ordinal) > end
+        && h.Contains("if (runQueued) PSyncRunQueuedReapply(queuedByUser, queuedForce, queuedLight, queuedCapRefresh);") && h.Contains("if (byUser) ForkBypassDebounceOnce();")
+        && h.Contains("Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: force, Caller: byUser ? \"QueuedUserReapply\" : \"QueuedReapply\", Light: light, CapRefresh: capRefresh));"),
+        "423/440: ending an application runs the queued reapply once, with the queued force/light/capRefresh, with the user flags set again");
+    Expect(m.Contains("if (pair.QueueReapplyIfBusy(force, light, capRefresh))") && !m.Contains("another application is already running!\",\n                        applicationBase, pair.PairUIDName);\n\n                    break;"),
+        "423/440: a cached reapply refused by a running application is queued with force/light/capRefresh, not dropped");
     Expect(p.Contains("if (DataHandler?.PSyncQueueReapplyIfBusy(byUser: true) == true) return true;") && p.Contains("public bool ReapplyCachedDataByUser()"),
         "423: a user reapply (unmute) while busy is queued as a user reapply");
     Expect(u.Contains("if (!pair.ReapplyCachedDataByUser()) _last.TryRemove(uid, out _);"), "423: the unmute restore does not count a reapply that could not run");
+    // 1.15.6.424 (423 audit I-1): pin the handler-level guards and arguments the audit's mutants removed
+    {
+        var qi = h.IndexOf("public bool PSyncQueueReapplyIfBusy(", StringComparison.Ordinal);
+        var qb = qi > 0 ? h.Substring(qi, Math.Min(900, h.Length - qi)) : "";
+        Expect(qb.Contains("if (_psyncDisposed) return false;") && qb.Contains("var user = byUser ?? Volatile.Read(ref _forkUserReapplyPending) == 1;"),
+            "424 (423 I-1): queueing is refused once the handler is disposed, and 'by user' defaults to the pending user flag");
+        var idle = qb.IndexOf("if (_runningApplicationId == null) return false;", StringComparison.Ordinal);
+        var queue = qb.IndexOf("_psyncReapplyAfterCurrent.Queue(user, force, light, capRefresh);", StringComparison.Ordinal);
+        Expect(idle > 0 && queue > idle, "424/440 (423 I-1): with nothing running nothing is queued (returns false before the queue call)");
+        var ri = h.IndexOf("private void PSyncRunQueuedReapply(bool byUser, bool force, bool light, bool capRefresh)", StringComparison.Ordinal);
+        var rb = ri > 0 ? h.Substring(ri, Math.Min(900, h.Length - ri)) : "";
+        Expect(rb.Contains("if (_psyncDisposed) return;") && rb.Contains("Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: force, Caller:") && rb.Contains("Light: light, CapRefresh: capRefresh") && !rb.Contains("Force: true"),
+            "424/440 (423 I-1/I-3): the queued run checks disposal and publishes with the queued force/light/capRefresh, not always Force: true");
+        var mi2 = m.IndexOf("the other application just ended; retrying", StringComparison.Ordinal);
+        var mb = mi2 > 0 ? m.Substring(mi2, Math.Min(260, m.Length - mi2)) : "";
+        Expect(mb.Contains("continue;") && !mb.Contains("break;"), "424 (423 I-1): when the other application just ended the cached reapply retries (continue), it does not stop");
+        Expect(m.Contains("if (pair.QueueReapplyIfBusy(force, light, capRefresh))"), "424/440 (423 I-3): the manager passes the requested force/light/capRefresh to the queue");
+        var ci = p.IndexOf("public bool ReapplyCachedDataByUser()", StringComparison.Ordinal);
+        var cb = ci > 0 ? p.Substring(ci, Math.Min(500, p.Length - ci)) : "";
+        Expect(cb.Contains("if (!HasCachedData) return false;"), "424 (423 I-1): a user reapply with nothing cached does nothing and says so");
+        // 1.15.6.424 (423 audit I-2): a reapply that stops early must not leave the user flags armed
+        Expect(m.Contains("pair?.ClearUserReapplyFlags(); // 1.15.6.424 (423 audit I-2)") && m.Contains("pair.ClearUserReapplyFlags(); // 1.15.6.424 (423 audit I-2)"),
+            "424 (423 I-2): the not-visible and held early exits clear the user reapply flags");
+        var fi = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.Fork.cs");
+        var fk = fi != null ? File.ReadAllText(fi) : "";
+        Expect(fk.Contains("public void ForkClearUserReapplyFlags() { Interlocked.Exchange(ref _forkBypassDebounceOnce, 0); Interlocked.Exchange(ref _forkUserReapplyPending, 0); Interlocked.Exchange(ref _psyncSilenceRedrawOnce, 0); Interlocked.Exchange(ref _psyncReapplyRedrawOnce, 0); }"),
+            "424/426/440: clearing resets the debounce bypass, the full-restart flag, the blacklist silence redraw and the one-shot reapply redraw");
+    }
 }
 
 // 1.15.6.422: ImageSharp 3.2 (fixed advisories) with the build-time key from the environment only; PNG/JPEG-only decode stays
@@ -2294,6 +2342,1518 @@ static byte[] MakeTestTex(int width, int height, int mipCount, uint format = 0x3
     Expect(imageTools != null && editProfile != null && File.ReadAllText(editProfile).Contains("Image.Load<Rgba32>(ImageTools.PngJpegOnly, pngBytes)"),
         "422: profile pictures still decode with the PNG/JPEG-only, no-metadata options");
 }
+
+// 1.15.6.424: "Prioritize players playing a whitelisted sound": a player whose data holds a whitelisted sound downloads in the top tier
+{
+    static bool IsWl(string path) => path.Contains("bpmloop", StringComparison.OrdinalIgnoreCase) || path.Contains("djset", StringComparison.OrdinalIgnoreCase);
+    // classifier: on/off, whitelist hit/miss
+    Expect(PriorityTiers.Classify(false, false, false, false, whitelistedSound: true) == PriorityTiers.Listed, "424: a whitelisted sound puts an unknown player in the top tier");
+    Expect(PriorityTiers.Classify(false, false, false, false) == PriorityTiers.Everyone && PriorityTiers.Classify(false, false, false, false, whitelistedSound: false) == PriorityTiers.Everyone,
+        "424: without the whitelisted sound (option off or no sound) the tier is unchanged");
+    Expect(PriorityTiers.Classify(false, true, false, false, true) == PriorityTiers.Listed && PriorityTiers.Classify(false, false, true, true, true) == PriorityTiers.Listed,
+        "424: the whitelisted sound beats friend, party and direct sync");
+    Expect(PriorityTiers.Classify(false, true, false, false) == PriorityTiers.InGameFriend && PriorityTiers.Classify(false, false, true, false) == PriorityTiers.PartyMember
+        && PriorityTiers.Classify(false, false, false, true) == PriorityTiers.DirectSync && PriorityTiers.Classify(true, false, false, false) == PriorityTiers.Listed,
+        "424: the four existing classes classify as before");
+    Expect(PriorityTiers.Classify(false, false, false, false, true) == 0, "424: the top tier is tier 0, no new tier (the per-tier slot shares stay five)");
+    // data -> paths
+    var paths = WhitelistedSoundPriority.ScdPathsOf(new IEnumerable<string>?[]
+    {
+        new[] { "sound/dj/Track1.SCD", "chara/a.mdl" }, null, new[] { "sound/voice/x.scd", "" }, new[] { "vfx/e.avfx" },
+    });
+    Expect(paths.Count == 2 && paths.Contains("sound/dj/track1.scd") && paths.Contains("SOUND/VOICE/X.SCD") && !paths.Contains("chara/a.mdl"), "424: only .scd game paths are kept, any case");
+    // whitelist hit / miss
+    var miss = WhitelistedSoundPriority.ScdPathsOf(new IEnumerable<string>?[] { new[] { "sound/voice/x.scd" } });
+    var hit = WhitelistedSoundPriority.ScdPathsOf(new IEnumerable<string>?[] { new[] { "sound/voice/x.scd", "sound/dj/BPMLoop_01.scd" } });
+    Expect(!WhitelistedSoundPriority.AnyWhitelisted(miss, IsWl) && WhitelistedSoundPriority.AnyWhitelisted(hit, IsWl) && !WhitelistedSoundPriority.AnyWhitelisted(null, IsWl)
+        && !WhitelistedSoundPriority.AnyWhitelisted(new HashSet<string>(), IsWl), "424: whitelist hit and miss (same word match as the Noises whitelist; no sounds and no data are a miss)");
+    // state: a player's data comes in, changes, leaves
+    var pair = new WhitelistedSoundPriority();
+    Expect(!pair.Has("w1", IsWl), "424: a player with no data has no whitelisted sound");
+    Expect(!pair.Set(miss, "w1", IsWl) && !pair.Has("w1", IsWl), "424: data without a whitelisted sound: no change, not prioritized");
+    Expect(pair.Set(hit, "w1", IsWl) && pair.Has("w1", IsWl), "424: data with a whitelisted sound turns the priority on and reports a change (waiting downloads are re-tiered)");
+    Expect(!pair.Set(hit, "w1", IsWl) && pair.Has("w1", IsWl), "424: the next data with the same answer reports no change");
+    Expect(pair.Set(miss, "w1", IsWl) && !pair.Has("w1", IsWl), "424: the next data without the sound drops the priority and reports a change (fallback)");
+    pair.Set(hit, "w1", IsWl); pair.Set(null, "w1", IsWl);
+    Expect(!pair.Has("w1", IsWl), "424: data cleared (pair gone) drops the priority");
+    // an edited whitelist is picked up without new data, and the answer is cached per signature
+    var calls = 0; bool Wl2(string x) { calls++; return x.Contains("voice", StringComparison.OrdinalIgnoreCase); }
+    pair.Set(miss, "w1", IsWl);
+    Expect(!pair.Has("w1", Wl2) && calls == 0, "424: an unchanged whitelist answers from the cache without re-matching");
+    Expect(pair.Has("w2", Wl2) && calls > 0, "424: a changed whitelist re-matches the same data (a new whitelist word applies without new data)");
+    pair.Clear(); Expect(!pair.Has("w2", Wl2), "424: Clear forgets the data");
+    // promotion of waiting downloads and fallback: a file two players need is waiting at their best tier; the whitelist answer re-tiers it
+    var dj = new WhitelistedSoundPriority();
+    var other = new WhitelistedSoundPriority();
+    bool optionOn = true;
+    int TierOf(string who) => PriorityTiers.Classify(false, who == "friend", false, who == "direct", optionOn && (who == "dj" ? dj : other).Has("w1", IsWl));
+    var waiting = new Dictionary<string, string[]> { ["fileA"] = new[] { "dj", "stranger" }, ["fileB"] = new[] { "stranger" }, ["fileC"] = new[] { "dj", "friend" } };
+    int[] Tiers() => waiting.Values.Select(l => PriorityTiers.BestOf(l, TierOf)).ToArray();
+    Expect(Tiers().SequenceEqual(new[] { 4, 4, 1 }), "424: before the DJ's data arrives: strangers wait in the last tier, a friend's file in the friend tier");
+    dj.Set(hit, "w1", IsWl);
+    Expect(Tiers().SequenceEqual(new[] { 0, 4, 0 }), "424: when the DJ's data holds a whitelisted sound, every waiting file the DJ needs jumps to the top tier (promotion), others stay");
+    optionOn = false;
+    Expect(Tiers().SequenceEqual(new[] { 4, 4, 1 }), "424: with the option off the same data changes nothing");
+    optionOn = true;
+    dj.Set(miss, "w1", IsWl);
+    Expect(Tiers().SequenceEqual(new[] { 4, 4, 1 }), "424: when their next data has no whitelisted sound they fall back to their normal tier");
+    Expect(PriorityTiers.BestOf(Array.Empty<string>(), TierOf) == PriorityTiers.Everyone, "424: a file nobody needs is the last tier");
+
+    // wiring pins
+    var cfgF = FindSource("PlayerSync", "Services", "VierAIConfig.cs");
+    var uiF = FindSource("PlayerSync", "UI", "Components", "NoiseFilterEditor.cs");
+    var qF = FindSource("PlayerSync", "WebAPI", "Files", "DownloadPriorityQueue.cs");
+    var hF = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
+    var pF = FindSource("PlayerSync", "PlayerData", "Pairs", "Pair.cs");
+    var wF = FindSource("PlayerSync", "WebAPI", "Files", "WhitelistedSoundPriority.cs");
+    Expect(cfgF != null && uiF != null && qF != null && hF != null && pF != null && wF != null, "424 sources found");
+    if (cfgF != null && uiF != null && qF != null && hF != null && pF != null && wF != null)
+    {
+        var c = File.ReadAllText(cfgF); var u = File.ReadAllText(uiF); var q = File.ReadAllText(qF); var hh = File.ReadAllText(hF); var pp = File.ReadAllText(pF); var w = File.ReadAllText(wF);
+        // config: off by default, an older config (no field) loads as off, saved and reloaded
+        Expect(c.Contains("public bool NoisesPrioritizeWhitelistedSound { get; set; } = false;"), "424: the option is off by default");
+        Expect(c.Contains("Try(nameof(VierAIConfig.NoisesPrioritizeWhitelistedSound), el => target.NoisesPrioritizeWhitelistedSound = el.GetBoolean());"), "424: the option is read back from the settings file (RoundTripSelfCheck covers the bool)");
+        var tryFn = c.IndexOf("void Try(string name, Action<JsonElement> apply)", StringComparison.Ordinal);
+        Expect(tryFn > 0 && c.IndexOf("if (!root.TryGetProperty(name, out var el)) return;", tryFn, StringComparison.Ordinal) > tryFn,
+            "424: a config from 423 without the field keeps the default (off)");
+        Expect(c.Contains("public bool NoisesAutoUnmuteWhitelisted { get; set; } = false;") && c.Contains("public bool SkipRedrawOnSoundOnlyChanges { get; set; } = false;"),
+            "424: the auto-unmute default and the DJ skip-redraw default are untouched");
+        // UI: directly under the auto-unmute option, indented, label and help text
+        var au = u.IndexOf("\"Auto-unmute when a muted player plays a whitelisted sound##\"", StringComparison.Ordinal);
+        var pr = u.IndexOf("\"Prioritize players playing a whitelisted sound##\"", StringComparison.Ordinal);
+        var rs = u.IndexOf("ImGui.Button(\"Reset lists##\"", StringComparison.Ordinal);
+        Expect(au > 0 && pr > au && rs > pr, "424: the checkbox sits right under the auto-unmute option, before the Reset lists button");
+        Expect(u.Substring(Math.Max(0, pr - 200), 200).Contains("using (ImRaii.PushIndent())"), "424: the checkbox is indented like a sub-option");
+        Expect(u.Contains("ui.DrawHelpText(\"Whitelist DJ tracks and ensure DJs load fast.") && u.Contains("cfg.NoisesPrioritizeWhitelistedSound = prioritize;")
+            && u.Contains("DownloadPriorityQueue.Instance?.Retier(\"the whitelisted sound priority option changing\");"),
+            "424: (i) help text, stores the option and re-tiers waiting downloads at once");
+        // queue: top tier with option on AND flag (443: pair-level boost as well as per-file .scd SoundBoost); re-tier uses the same function
+        Expect(q.Contains("PriorityTiers.PairSoundBoost(cfg.NoisesPrioritizeWhitelistedSound, () => pair.PSyncHasWhitelistedSound)")
+            && q.Contains("PriorityTiers.SoundBoost(cfg.NoisesPrioritizeWhitelistedSound, () => pair.PSyncIsSoundFile(fileHash), () => pair.PSyncHasWhitelistedSound)")
+            && q.Contains("pair.IsDirectlyPaired && !pair.IsOneSidedPair, whitelistedSound);")
+            && q.Contains("return PriorityTiers.BestOf(pairs, p => GetTier(p, key));"), "424/425/443: the queue classifies with pair-level and per-file whitelisted sound boost and re-tiers with the same rule");
+        // handler: the paths are taken from the received data before any download of it, on every data and on data reset
+        var ni = hh.IndexOf("PSyncNoteIncomingSounds(characterData);", StringComparison.Ordinal);
+        var ns = hh.IndexOf("PSyncNoteStripSignature(characterData);", StringComparison.Ordinal);
+        Expect(ni > 0 && ns > ni && hh.Contains("PSyncNoteIncomingSounds(null);"), "424: the sound paths are noted from the received data when it arrives and cleared with the data");
+        Expect(hh.Contains("if (on) MareSynchronos.WebAPI.Files.DownloadPriorityQueue.Instance?.Retier(") && hh.Contains("Logger.LogInformation(\"Priority: {pair} {state} a whitelisted sound in their data"),
+            "424: a change re-tiers waiting downloads (only when the option is on) and is logged");
+        Expect(pp.Contains("public bool PSyncHasWhitelistedSound => DataHandler?.PSyncHasWhitelistedSound ?? false;"), "424: Pair exposes the flag");
+        // priority only: nothing in the new helper touches permissions, mutes or applied data
+        Expect(!w.Contains("Permission") && !w.Contains("Mute") && !w.Contains("ToggleMute") && !w.Contains("Mediator") && !w.Contains("Apply"), "424: the helper is priority only (no permission, mute or apply code)");
+    }
+}
+
+// 424: Noises playing list: rows whose sounds the blacklist stripped (blocked state, fade timer, drop)
+{
+    const string sig = "sound/a/djbanned.scd|sound/b/other.scd";
+    Expect(StrippedSounds.IsStripped(sig, "sound/a/djbanned.scd") && StrippedSounds.IsStripped(sig, "Sound/A/DJBanned.scd"), "424: a path in the applied strip signature is stripped (case-insensitive)");
+    Expect(!StrippedSounds.IsStripped(sig, "sound/a/djban.scd") && !StrippedSounds.IsStripped(sig, "sound/a/djbanned.scd.x"), "424: only whole paths match (no partial match)");
+    Expect(!StrippedSounds.IsStripped(null, "sound/a/djbanned.scd") && !StrippedSounds.IsStripped("", "sound/a/djbanned.scd") && !StrippedSounds.IsStripped(sig, null) && !StrippedSounds.IsStripped(sig, ""),
+        "424: nothing applied yet, stripping off or no path never blocks");
+    Expect(StrippedSounds.AllStripped(new[] { "sound/a/djbanned.scd", "sound/b/other.scd" }, sig), "424: every flagged sound stripped -> blocked");
+    Expect(!StrippedSounds.AllStripped(new[] { "sound/a/djbanned.scd", "sound/c/live.scd" }, sig), "424: one sound still playing -> not blocked");
+    Expect(!StrippedSounds.AllStripped(Array.Empty<string>(), sig) && !StrippedSounds.AllStripped(new[] { "sound/a/djbanned.scd" }, null), "424: no flagged sounds, or nothing stripped -> not blocked");
+    var now = new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero);
+    var recent = new List<(string, DateTimeOffset)>
+    {
+        ("sound/a/djbanned.scd", now.AddSeconds(-3)),
+        ("sound/c/live.scd", now.AddSeconds(-30)),
+        ("sound/z/old.scd", now.AddSeconds(-200)),
+    };
+    // state began 40 s ago: the live sound belongs to the state, the old one does not
+    var flagged = StrippedSounds.FlaggedPaths(recent, now.AddSeconds(-40), now, 2.5, 10);
+    Expect(flagged.Count == 2 && flagged.Contains("sound/c/live.scd") && !flagged.Contains("sound/z/old.scd"), "424: flagged = newest plus the sounds of the current state, not older ones");
+    Expect(!StrippedSounds.AllStripped(flagged, sig), "424: a live sound in the same state keeps the row unblocked");
+    var onlyBanned = StrippedSounds.FlaggedPaths(recent, now.AddSeconds(-10), now, 2.5, 10);
+    Expect(onlyBanned.Count == 1 && StrippedSounds.AllStripped(onlyBanned, sig), "424: only the stripped sound in the current state -> blocked");
+    var staleNewest = StrippedSounds.FlaggedPaths(new List<(string, DateTimeOffset)> { ("sound/a/djbanned.scd", now.AddSeconds(-50)) }, now.AddSeconds(-5), now, 2.5, 10);
+    Expect(staleNewest.Count == 1 && StrippedSounds.AllStripped(staleNewest, sig), "424: the newest sound is always flagged, even when it is older than the current state");
+    Expect(!StrippedSounds.ShouldDrop(now, now.AddSeconds(StrippedSounds.BlockedLingerSeconds - 0.1)) && StrippedSounds.ShouldDrop(now, now.AddSeconds(StrippedSounds.BlockedLingerSeconds)),
+        "424: a blocked row is dropped after the linger time");
+    Expect(StrippedSounds.BlockedTitle == "Blocked (blacklisted)" && StrippedSounds.BlockedDetail == "Sound removed, not playing", "424: blocked row texts");
+
+    var ph = FindSource("PlayerSync", "PlayerData", "Handlers", "PairHandler.cs");
+    var bl = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.Blacklist.cs");
+    var nm = FindSource("PlayerSync", "UI", "NoiseMakersUi.cs");
+    if (ph != null && bl != null && nm != null)
+    {
+        var p = File.ReadAllText(ph).Replace("\r\n", "\n");
+        var b = File.ReadAllText(bl).Replace("\r\n", "\n");
+        var n = File.ReadAllText(nm).Replace("\r\n", "\n");
+        // (2) a load of a stripped path returns before it can record a failure or restart a fade
+        var start = p.IndexOf("private void ApplySoundLoad(", StringComparison.Ordinal);
+        var body = start < 0 ? "" : p.Substring(start);
+        var gate = body.IndexOf("if (Pair.PSyncIsStrippedPath(gamePath))", StringComparison.Ordinal);
+        var failIdx = body.IndexOf("SoundActivity.OnSoundLoadFailed(", StringComparison.Ordinal);
+        var loadIdx = body.IndexOf("SoundActivity.OnSoundLoaded(", StringComparison.Ordinal);
+        Expect(gate > 0 && gate < failIdx && gate < loadIdx, "424: a stripped path is checked before a failed or successful load is recorded (it never restarts the fade timer)");
+        var gateEnd = body.IndexOf("\n        }", gate, StringComparison.Ordinal);
+        Expect(gate > 0 && body.Substring(gate, gateEnd - gate).Contains("return;"), "424: the stripped-path load returns without touching the state");
+        Expect(b.Contains("=> PSyncBlacklistStripActive() && PSyncIsBlacklistedScd(gamePath) && StrippedSounds.IsStripped(PSyncAppliedStripSignature, gamePath);"),
+            "424: stripped = strip active, still blacklisted under the current filter, and in the applied signature");
+        Expect(n.Contains("if (IsBlockedRow(pair, now))") && n.Contains("if (StrippedSounds.ShouldDrop(blockedSince, now)) continue;") && n.Contains("_blockedRows.Add(uid);"),
+            "424: the Noises window marks blocked rows and drops them after the linger time");
+        Expect(n.Contains("var glow = blocked ? null : NoiseGlow.ColorFor(") && n.Contains("(blocked)") && n.Contains("StrippedSounds.BlockedTitle + \"\\n\" + StrippedSounds.BlockedDetail"),
+            "424: a blocked row has no red glow, is dimmed and says why in its tooltip");
+        Expect(!File.ReadAllText(FindSource("PlayerSync", "Services", "StrippedSounds.cs")!).Contains("Permission"), "424: the stripped-sound helper touches no permission or mute code");
+    }
+}
+
+
+// 425: a blacklist edit silences players already playing a newly blocked sound; sound-only DJ boost; 424 audit I-1, I-2, I-4
+{
+    var off = new StrippedSounds.FilterState(false, new[] { "bpm" }, new[] { "suck" });
+    var none = new StrippedSounds.FilterState(true, new[] { "bpm" }, Array.Empty<string>());
+    var suck = new StrippedSounds.FilterState(true, new[] { "bpm" }, new[] { "suck" });
+    var suckSchlop = new StrippedSounds.FilterState(true, new[] { "bpm" }, new[] { "suck", "schlop" });
+    Expect(StrippedSounds.IsBlockedUnder(suck, "vfx/bonefactor/Suck7.scd") && StrippedSounds.IsBlockedUnder(suck, "sound/x/SUCK1.SCD"), "425: a blacklist word in the file name blocks the sound (any case)");
+    Expect(!StrippedSounds.IsBlockedUnder(off, "vfx/bonefactor/suck7.scd"), "425: nothing is blocked with auto-mute blacklisted off");
+    Expect(!StrippedSounds.IsBlockedUnder(suck, "sound/suck/track.scd") && !StrippedSounds.IsBlockedUnder(suck, "vfx/suck7.avfx") && !StrippedSounds.IsBlockedUnder(suck, null) && !StrippedSounds.IsBlockedUnder(suck, ""),
+        "425: only .scd files, and only the file name counts (a folder named like the word does not block)");
+    Expect(!StrippedSounds.IsBlockedUnder(suck, "sound/dj/bpm_suck_mix.scd"), "425: the whitelist wins over the blacklist");
+    // the t942 case: "suck" added while two players are playing suck sounds
+    var playerA = new[] { "vfx/bonefactor/suck7.scd", "vfx/bonefactor/suck8.scd", "vfx/bonefactor/suck9.scd", "sound/voice/hi.scd" };
+    var playerB = new[] { "vfx/bonefactor/suck1.scd", "vfx/bonefactor/suck2.scd", "vfx/bonefactor/suck3.scd" };
+    var playerC = new[] { "sound/voice/hi.scd", "sound/dj/bpm_loop.scd" };
+    Expect(StrippedSounds.NewlyBlocked(playerA, none, suck).Count == 3 && StrippedSounds.NewlyBlocked(playerB, none, suck).Count == 3,
+        "425: adding a word finds every player whose sounds it newly blocks (they are re-applied with a redraw at once)");
+    Expect(StrippedSounds.NewlyBlocked(playerC, none, suck).Count == 0, "425: a player with no matching sound is left alone (no redraw)");
+    Expect(StrippedSounds.NewlyBlocked(playerA, suck, suckSchlop).Count == 0, "425: adding an unrelated word does not redraw players whose sounds were already blocked");
+    Expect(StrippedSounds.NewlyBlocked(playerA, suck, none).Count == 0, "425: removing a word blocks nothing new (the sound comes back through the normal outdated reapply)");
+    Expect(StrippedSounds.NewlyBlocked(playerA, off, suck).Count == 3, "425: turning auto-mute blacklisted on silences players already playing blacklisted sounds");
+    Expect(StrippedSounds.NewlyBlocked(new[] { "sound/dj/bpm_suck.scd" }, new StrippedSounds.FilterState(true, new[] { "bpm" }, new[] { "suck" }), new StrippedSounds.FilterState(true, Array.Empty<string>(), new[] { "suck" })).Count == 1,
+        "425: removing the whitelist word that protected a blacklisted sound newly blocks it");
+    Expect(StrippedSounds.NewlyBlocked(null, none, suck).Count == 0, "425: a player without sounds has nothing to silence");
+
+    // B8 (424 audit I-4): the blocked-since prune
+    var since = new Dictionary<string, int> { ["a"] = 1, ["b"] = 2, ["c"] = 3 };
+    var scratch = new List<string> { "stale" };
+    Expect(StrippedSounds.PruneUnseen(since, new HashSet<string> { "b" }, scratch) == 2 && since.Count == 1 && since.ContainsKey("b"),
+        "425: a row not blocked this frame loses its blocked-since time (a later block starts a fresh linger time)");
+    Expect(StrippedSounds.PruneUnseen(since, new HashSet<string> { "b" }, scratch) == 0 && since.Count == 1, "425: rows still blocked keep their time");
+    Expect(StrippedSounds.PruneUnseen(new Dictionary<string, int>(), new HashSet<string>(), scratch) == 0, "425: nothing to prune");
+
+    // L-2: only the DJ's sound files get the top tier
+    var hashes = WhitelistedSoundPriority.ScdHashesOf(new (IEnumerable<string>?, string?)[]
+    {
+        (new[] { "sound/dj/bpm_loop.scd" }, "HSCD1"), (new[] { "chara/a.mdl", "sound/x/Y.SCD" }, "hscd2"), (new[] { "chara/a.mdl" }, "HMDL"),
+        (null, "HNULL"), (new[] { "sound/z.scd" }, null), (new[] { "sound/z.scd" }, ""),
+    });
+    // 1.15.6.426 (425 audit L-1): a hash with any non-.scd game path (hscd2 is also an .mdl) is not a sound file
+    Expect(hashes.Count == 1 && hashes.Contains("hscd1") && !hashes.Contains("HSCD2") && !hashes.Contains("HMDL") && !hashes.Contains("HNULL"),
+        "425/426 L-1: the sound file hashes are the files whose game paths are all .scd (any case), nothing else");
+    bool IsWl425(string x) => x.Contains("bpm", StringComparison.OrdinalIgnoreCase);
+    var djState = new WhitelistedSoundPriority();
+    var djPaths = WhitelistedSoundPriority.ScdPathsOf(new IEnumerable<string>?[] { new[] { "sound/dj/bpm_loop.scd" } });
+    Expect(!djState.IsSoundFile("HSCD1"), "425: no data, no sound files");
+    djState.Set(djPaths, "w1", IsWl425, hashes);
+    Expect(djState.IsSoundFile("HSCD1") && !djState.IsSoundFile("HMDL") && !djState.IsSoundFile(null) && !djState.IsSoundFile(""), "425: a download hash is a sound file only when it is one of their .scd files");
+    djState.Clear(); Expect(!djState.IsSoundFile("HSCD1"), "425: Clear forgets the sound files");
+    djState.Set(djPaths, "w1", IsWl425, hashes);
+    var boostCalls = 0;
+    bool Wl() { boostCalls++; return true; }
+    Expect(PriorityTiers.SoundBoost(true, () => true, () => true) && !PriorityTiers.SoundBoost(true, () => false, () => true) && !PriorityTiers.SoundBoost(false, () => true, () => true)
+        && !PriorityTiers.SoundBoost(true, () => true, () => false), "425: boost = option on AND a sound file AND a whitelisted sound in their data");
+    Expect(!PriorityTiers.SoundBoost(false, () => true, Wl) && !PriorityTiers.SoundBoost(true, () => false, Wl) && boostCalls == 0, "425: the whitelist match runs only for a sound file with the option on");
+    int FileTier(string file) => PriorityTiers.Classify(false, false, false, false, PriorityTiers.SoundBoost(true, () => djState.IsSoundFile(file), () => djState.Has("w1", IsWl425)));
+    Expect(FileTier("HSCD1") == 0 && FileTier("HMDL") == PriorityTiers.Everyone, "425: the DJ's sound file goes to the top tier, their model stays in their normal tier");
+
+    // I-1: Has() re-match never overwrites a newer Set()
+    var raced = new WhitelistedSoundPriority();
+    var oldPaths = WhitelistedSoundPriority.ScdPathsOf(new IEnumerable<string>?[] { new[] { "sound/a/bpm_old.scd" } });
+    var newPaths = WhitelistedSoundPriority.ScdPathsOf(new IEnumerable<string>?[] { new[] { "sound/a/plain.scd" } });
+    raced.Set(oldPaths, "w1", IsWl425);
+    var inMatch = false;
+    bool RacingWl(string x)
+    {
+        if (!inMatch) { inMatch = true; raced.Set(newPaths, "w2", IsWl425); } // new data lands while Has() re-matches the old paths
+        return IsWl425(x);
+    }
+    Expect(!raced.Has("w2", RacingWl), "425 I-1: a Set() during the re-match wins (the answer is for the new data)");
+    Expect(!raced.Has("w2", _ => throw new InvalidOperationException()), "425 I-1: the newer state is kept and answers from its cache");
+    var flip = new WhitelistedSoundPriority();
+    flip.Set(oldPaths, "w1", _ => false);
+    Expect(!flip.Set(oldPaths, "w2", IsWl425) && flip.Has("w2", IsWl425), "425: same data after a whitelist edit is no change for Set (the edit itself re-tiers), compared under the new whitelist, not a stale cached answer");
+    Expect(flip.Set(newPaths, "w2", IsWl425) && !flip.Has("w2", IsWl425), "425: new data without the sound is a change");
+
+    var q425 = FindSource("PlayerSync", "WebAPI", "Files", "DownloadPriorityQueue.cs");
+    var nf425 = FindSource("PlayerSync", "Services", "NoiseFilter.cs");
+    var nm425 = FindSource("PlayerSync", "UI", "NoiseMakersUi.cs");
+    var p425 = FindSource("PlayerSync", "PlayerData", "Pairs", "Pair.cs");
+    var bl425 = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.Blacklist.cs");
+    var fm425 = FindSource("PlayerSync", "WebAPI", "Files", "FileDownloadManager.cs");
+    var ph425 = FindSource("PlayerSync", "PlayerData", "Handlers", "PairHandler.cs");
+    Expect(q425 != null && nf425 != null && nm425 != null && p425 != null && bl425 != null && fm425 != null && ph425 != null, "425 sources found");
+    if (q425 != null && nf425 != null && nm425 != null && p425 != null && bl425 != null && fm425 != null && ph425 != null)
+    {
+        var q = File.ReadAllText(q425).Replace("\r\n", "\n");
+        var nf = File.ReadAllText(nf425).Replace("\r\n", "\n");
+        var nm = File.ReadAllText(nm425).Replace("\r\n", "\n");
+        var pp = File.ReadAllText(p425).Replace("\r\n", "\n");
+        var bl = File.ReadAllText(bl425).Replace("\r\n", "\n");
+        var fm = File.ReadAllText(fm425).Replace("\r\n", "\n");
+        var ph = File.ReadAllText(ph425).Replace("\r\n", "\n");
+        // item 1 wiring
+        var pub = nf.IndexOf("VierAIConfigStore.MarkDirty();\n        // 1.15.6.425", StringComparison.Ordinal);
+        Expect(pub > 0 && nf.IndexOf("try { listener(whitelist); }", pub, StringComparison.Ordinal) > pub, "425: Publish raises Changed after storing the list, each listener guarded");
+        Expect(nm.Contains("NoiseFilter.Changed += OnNoiseFilterChanged;") && nm.Contains("NoiseFilter.Changed -= OnNoiseFilterChanged;"), "425: the Noises window acts on a list edit at once and unsubscribes on dispose");
+        var nb = nm.IndexOf("StrippedSounds.NewlyBlocked(pair.PSyncSoundPathsForBlacklist(), before.Value, state)", StringComparison.Ordinal);
+        var sn = nb > 0 ? nm.IndexOf("pair.PSyncSilenceBlacklistedNow();", nb, StringComparison.Ordinal) : -1;
+        var od = sn > 0 ? nm.IndexOf("if (pair.PSyncBlacklistStripOutdated())", sn, StringComparison.Ordinal) : -1;
+        Expect(nb > 0 && sn > nb && od > sn, "425: newly blocked players are silenced now; the outdated reapply stays for removals");
+        Expect(nm.Contains("if (first || pair.UserPair == null || pair.IsPaused || !pair.IsVisible) continue;") && nm.Contains("before == null || !pair.PSyncBlacklistStripIsActive()"),
+            "425: only visible, unpaused pairs with the strip active, never on the first pass");
+        Expect(pp.Contains("DataHandler?.PSyncArmBlacklistSilence();\n        ReapplyCachedData(forced: true);"), "425: silencing is a forced reapply");
+        Expect(bl.Contains("Interlocked.Exchange(ref _forkBypassDebounceOnce, 1);\n        Interlocked.Exchange(ref _psyncSilenceRedrawOnce, 1);"), "425/426 I-3: silencing skips the duplicate check and ends in a redraw (own flag)");
+        Expect(bl.Contains("all.UnionWith(received);") && bl.Contains("all.UnionWith(referenced);") && bl.Contains("all.UnionWith(_psyncObservedForeignScd);"), "425: own, referenced and observed sounds are checked");
+        // L-1 unchanged: a blocked sound returns before the auto-mute bookkeeping
+        Expect(ph.Contains("if (Pair.PSyncIsStrippedPath(gamePath))"), "425: the 424 blocked-sound gate (no whole-player auto-mute) is kept");
+        // L-2 / I-2 wiring
+        Expect(q.Contains("if (pair != null) tier = Math.Min(tier, GetTier(pair, key)); // 1.15.6.425: a boosted sound file waits in the top tier")
+            && q.Contains("if (pair != null) tier = Math.Min(tier, GetTier(pair, key)); // 1.15.6.425: per-file tier (sound boost)"), "425: waiting and promoted downloads use the per-file tier");
+        Expect(q.Contains("var t = BestTierOf(w.Pairs, w.Key);") && q.Contains("var t = BestTierOf(pairs, key);"), "425: re-tiering is per file");
+        Expect(q.Contains("public int GetTier(Pair? pair) => GetTier(pair, null);"), "425: the batch tier and the work gate get no sound boost");
+        Expect(q.Contains("if (whitelist && VierAIConfigStore.Current.NoisesPrioritizeWhitelistedSound) Retier(\"a whitelist edit\");"), "425 I-2: a whitelist edit re-tiers waiting downloads");
+        Expect(fm.Contains("directDownload.Hash, batchTier"), "425: downloads wait with their file hash as the key (the per-file tier lookup)");
+        // I-4: the 424 mutants that survived
+        Expect(pp.Contains("public bool QueueReapplyIfBusy(bool force = true, bool light = false, bool capRefresh = false)")
+            && pp.Contains("DataHandler?.PSyncQueueReapplyIfBusy(force: force, light: light, capRefresh: capRefresh) ?? false;"),
+            "425/440: a queued reapply keeps whether it was forced, light, or capRefresh");
+        Expect(pp.Contains("public void ClearUserReapplyFlags() => DataHandler?.ForkClearUserReapplyFlags();"), "425 I-4 (I2d): ClearUserReapplyFlags reaches the handler");
+        Expect(nm.Contains("StrippedSounds.PruneUnseen(_blockedSince, _blockedSeen, _scratchRemove);"), "425 I-4 (B8): the Noises window prunes blocked-since times every frame");
+    }
+}
+
+// 425 (t947): a first load applied full-size textures, then the texture cap job sent a forced reapply ~6 s later whose redraw
+// restarted the player's sounds. The first apply now waits briefly for the job: one apply, already capped, no second redraw.
+{
+    Expect(FirstApplyGate.ShouldHold(true, false, false, true, true), "425: a first apply with textures and the cap on waits for its caps");
+    Expect(!FirstApplyGate.ShouldHold(false, false, false, true, true) && !FirstApplyGate.ShouldHold(true, true, false, true, true)
+        && !FirstApplyGate.ShouldHold(true, false, true, true, true) && !FirstApplyGate.ShouldHold(true, false, false, false, true)
+        && !FirstApplyGate.ShouldHold(true, false, false, true, false),
+        "425: no wait with the cap off, an exempt pair, decisions already made (later applies), no textures, or an apply that changes no files");
+    Expect(FirstApplyGate.Wait > TimeSpan.Zero && FirstApplyGate.Wait <= TimeSpan.FromSeconds(8), "425: the wait is short and bounded");
+    var gate = new FirstApplyGate();
+    // job finishes in time: the apply gets the caps and the job sends no reapply
+    var w1 = gate.WaitAsync("dj", TimeSpan.FromSeconds(5), CancellationToken.None);
+    Expect(!w1.IsCompleted, "425: the first apply is held while the job runs");
+    Expect(gate.Complete("dj"), "425: the finished job sees the waiting apply (and so sends no forced reapply)");
+    Expect(w1.Wait(2000) && w1.Result, "425: the held apply goes ahead with the caps");
+    Expect(!gate.Complete("dj"), "425: a later job for the same pair has no waiter (normal reapply rules)");
+    // job too slow: the apply goes ahead full size, the job then reapplies as before
+    var w2 = gate.WaitAsync("slow", TimeSpan.FromMilliseconds(50), CancellationToken.None);
+    Expect(w2.Wait(2000) && !w2.Result, "425: past the wait the apply goes ahead without the caps");
+    Expect(!gate.Complete("slow"), "425: a job that finishes after the timeout reapplies as before (fallback)");
+    // cancelled apply
+    using (var cts = new CancellationTokenSource())
+    {
+        var w3 = gate.WaitAsync("gone", TimeSpan.FromSeconds(5), cts.Token);
+        cts.Cancel();
+        Expect(w3.Wait(2000) && !w3.Result && !gate.Complete("gone"), "425: a cancelled apply stops waiting and leaves no waiter");
+    }
+    // two applies of one pair share the waiter
+    var w4 = gate.WaitAsync("two", TimeSpan.FromSeconds(5), CancellationToken.None);
+    var w5 = gate.WaitAsync("two", TimeSpan.FromSeconds(5), CancellationToken.None);
+    Expect(gate.Complete("two") && w4.Wait(2000) && w5.Wait(2000) && w4.Result && w5.Result, "425: every waiting apply of the pair is released by its job");
+    var w6 = gate.WaitAsync("cleared", TimeSpan.FromSeconds(5), CancellationToken.None);
+    gate.Clear();
+    Expect(w6.Wait(2000) && !w6.Result, "425: Clear releases waiters (no apply hangs)");
+    // race: the job completes right as the wait abandons
+    var tcs = gate.Register("race");
+    Expect(gate.Complete("race") && gate.Abandon("race", tcs), "425: an abandon after the job completed still reports the caps as ready");
+    var tcs2 = gate.Register("race2");
+    Expect(!gate.Abandon("race2", tcs2) && !gate.Complete("race2"), "425: an abandon before the job removes the waiter (the job then reapplies)");
+    // NeedsReapply rules kept: no forced reapply when the applied caps already match and nothing was made
+    var capsA = new Dictionary<string, (int Cap, bool Eye, bool Clamp)>(StringComparer.OrdinalIgnoreCase) { ["h1"] = (1024, false, false) };
+    Expect(!TextureCapTiers.NeedsReapply(capsA, capsA, 0), "425: applied caps already match and no copy made -> no forced reapply");
+    Expect(TextureCapTiers.NeedsReapply(new Dictionary<string, (int, bool, bool)>(), capsA, 0), "425: full-size apply vs wanted caps still reapplies (fallback after a timeout)");
+
+    var capF = FindSource("PlayerSync", "Services", "TextureCap", "TextureCapService.cs");
+    var hF425 = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
+    var rdF = FindSource("PlayerSync", "Services", "VierAIConfig.cs");
+    Expect(capF != null && hF425 != null && rdF != null, "425 texture sources found");
+    if (capF != null && hF425 != null && rdF != null)
+    {
+        var cs = File.ReadAllText(capF).Replace("\r\n", "\n");
+        var hs = File.ReadAllText(hF425).Replace("\r\n", "\n");
+        var wait = hs.IndexOf("await psyncCap.WaitForFirstCapsAsync(Pair.UserData, moddedPathsData, dataApplication.UpdateModdedPaths, cancellationToken)", StringComparison.Ordinal);
+        var apply = hs.IndexOf("TextureCapService.Instance?.ApplyCaps(Pair.UserData, moddedPathsData, dataApplication.UpdateModdedPaths)", StringComparison.Ordinal);
+        Expect(wait > 0 && apply > wait, "425: the apply waits for the first caps before swapping texture paths");
+        var reg = cs.IndexOf("var wait = _firstApply.WaitAsync(user.UID, FirstApplyGate.Wait, ct);", StringComparison.Ordinal);
+        var enq = cs.IndexOf("Enqueue(user.UID, user.AliasOrUID, moddedPaths);", reg < 0 ? 0 : reg, StringComparison.Ordinal);
+        Expect(reg > 0 && enq > reg, "425: the waiter is registered before the job is queued (a fast job cannot be missed)");
+        var comp = cs.IndexOf("if (_firstApply.Complete(job.Uid))", StringComparison.Ordinal);
+        var need = cs.IndexOf("if (TextureCapTiers.NeedsReapply(applied, wanted, made))", StringComparison.Ordinal);
+        var dec = cs.IndexOf("_decisions[job.Uid] = new Dictionary", StringComparison.Ordinal);
+        Expect(dec > 0 && comp > dec && need > comp && cs.Substring(comp, need - comp).Contains("return;"),
+            "425: the job publishes its caps and makes copies before releasing the apply, and then sends no reapply");
+        Expect(File.ReadAllText(rdF).Contains("public bool SkipRedrawOnSoundOnlyChanges { get; set; } = false;"), "425: the DJ skip-redraw default is untouched");
+    }
+}
+
+// ===== 1.15.6.426 (PFAF-26): texture cap without redraws, light reapplies, audit 115670 todos =====
+{
+    // item 2: classifier parts by game path
+    Expect(TextureCapRules.PartOfPath("chara/equipment/e6001/texture/v01_c0201e6001_top_n.tex") == TexturePart.Gear, "426: equipment textures are gear");
+    Expect(TextureCapRules.PartOfPath("chara/accessory/a0001/texture/v01_c0101a0001_ear_m.tex") == TexturePart.Gear, "426: accessories are gear");
+    Expect(TextureCapRules.PartOfPath("chara/weapon/w0101/obj/body/b0001/texture/v01_w0101b0001_n.tex") == TexturePart.Weapon, "426: weapons (even obj/body) are weapons, capped with gear");
+    Expect(TextureCapRules.PartOfPath("chara/human/c0201/obj/body/b0001/texture/c0201b0001_base.tex") == TexturePart.Body, "426: body skin is body");
+    Expect(TextureCapRules.PartOfPath("chara/human/c1401/obj/face/f0001/texture/c1401f0001_fac_n.tex") == TexturePart.Body, "426: faces are body");
+    Expect(TextureCapRules.PartOfPath("chara/human/c0101/obj/hair/h0005/texture/c0101h0005_hir_n.tex") == TexturePart.Body, "426: hair is body");
+    Expect(TextureCapRules.PartOfPath("chara/human/c1401/obj/tail/t0001/texture/c1401t0001_til_n.tex") == TexturePart.Body, "426: tails are body");
+    Expect(TextureCapRules.PartOfPath("chara/human/c1801/obj/zear/z0001/texture/c1801z0001_zer_n.tex") == TexturePart.Body, "426: ears are body");
+    Expect(TextureCapRules.PartOfPath("chara/common/texture/eye/eye01_base.tex") == TexturePart.Body, "426: shared eye/skin textures are body");
+    Expect(TextureCapRules.PartOfPath("chara/monster/m0451/obj/body/b0001/texture/v01_m0451b0001_d.tex") == TexturePart.Body, "426: mounts/monsters are body");
+    Expect(TextureCapRules.PartOfPath("chara/demihuman/d1003/obj/equipment/e0001/texture/v01_d1003e0001_top_d.tex") == TexturePart.Body, "426: demihuman mounts are body");
+    Expect(TextureCapRules.PartOfPath("CHARA\\Human\\c0201\\obj\\body\\b0001\\texture\\x.tex") == TexturePart.Body, "426: backslashes and case do not matter");
+    Expect(TextureCapRules.PartOfPath("mods/bibo/obj/body/skin_n.tex") == TexturePart.Body, "426: a mod path with obj/body is body");
+    Expect(TextureCapRules.PartOfPath("vfx/common/texture/x.tex") == TexturePart.Gear && TextureCapRules.PartOfPath(null) == TexturePart.Gear
+        && TextureCapRules.PartOfPath("mods/prop/ring_d.tex") == TexturePart.Gear, "426: unknown paths count as gear");
+    Expect(TextureCapRules.Combine(TexturePart.Gear, TexturePart.Body) == TexturePart.Body && TextureCapRules.Combine(TexturePart.Body, TexturePart.Weapon) == TexturePart.Body
+        && TextureCapRules.Combine(TexturePart.Gear, TexturePart.Weapon) == TexturePart.Weapon && TextureCapRules.Combine(TexturePart.Gear, TexturePart.Gear) == TexturePart.Gear,
+        "426: a texture with several owners: body wins, then weapon, then gear");
+    Expect(!TextureCapRules.ScopeAllows(TextureCapRules.ScopeGearOnly, TexturePart.Body) && TextureCapRules.ScopeAllows(TextureCapRules.ScopeGearOnly, TexturePart.Gear)
+        && TextureCapRules.ScopeAllows(TextureCapRules.ScopeGearOnly, TexturePart.Weapon) && TextureCapRules.ScopeAllows(TextureCapRules.ScopeGearAndBodies, TexturePart.Body),
+        "426: Gear only never caps body; Gear and bodies caps everything");
+    Expect(TextureCapRules.NormalizeScope(7) == 0 && TextureCapRules.NormalizeScope(-1) == 0 && TextureCapRules.NormalizeScope(1) == 1, "426: an unknown scope is Gear only");
+    Expect(TextureCapRules.ScopeLabels.Length == 2 && TextureCapRules.ScopeLabels[0] == "Gear only" && TextureCapRules.ScopeLabels[1] == "Gear and bodies"
+        && TextureCapRules.ScopeTooltip.Contains("redraw"), "426: the scope combo reads Gear only / Gear and bodies and warns about redraws");
+
+    // item 1: refresh plan (never a full redraw for gear)
+    Expect(TextureCapRules.Plan(true, false, 0, true) == CapRefreshPlan.TextureRefresh && TextureCapRules.Plan(true, false, 1, true) == CapRefreshPlan.TextureRefresh,
+        "426: a gear cap change refreshes in place, in both scopes");
+    Expect(TextureCapRules.Plan(false, true, 1, true) == CapRefreshPlan.Redraw && TextureCapRules.Plan(true, true, 1, true) == CapRefreshPlan.Redraw,
+        "426: Gear and bodies: a body cap change gets one redraw");
+    Expect(TextureCapRules.Plan(false, true, 1, false) == CapRefreshPlan.TextureRefresh, "426: a settings change never redraws a body (next natural load)");
+    Expect(TextureCapRules.Plan(false, true, 0, true) == CapRefreshPlan.TextureRefresh, "426: Gear only: body caps removed refresh without a redraw");
+    Expect(TextureCapRules.Plan(false, false, 1, true) == CapRefreshPlan.None, "426: nothing changed, nothing to do");
+
+    // item 4: coalescing (at most one per pair per 10 s)
+    var t0 = new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc);
+    var w = TextureCapRules.CoalesceWindow;
+    Expect(w == TimeSpan.FromSeconds(10), "426: the cap-ready window is 10 s");
+    Expect(TextureCapRules.Coalesce(null, t0, w, false).Action == CoalesceAction.Fire, "426: the first cap-ready fires");
+    var c1 = TextureCapRules.Coalesce(t0, t0.AddSeconds(3), w, false);
+    Expect(c1.Action == CoalesceAction.Delay && c1.Delay == TimeSpan.FromSeconds(7), "426: a second one within 10 s waits for the end of the window");
+    Expect(TextureCapRules.Coalesce(t0, t0.AddSeconds(4), w, true).Action == CoalesceAction.Drop, "426: a third one folds into the waiting one");
+    Expect(TextureCapRules.Coalesce(t0, t0.AddSeconds(10), w, false).Action == CoalesceAction.Fire, "426: after the window it fires again");
+    Expect(TextureCapRules.Coalesce(t0, t0.AddSeconds(30), w, true).Action == CoalesceAction.Drop, "426: a delayed one already waiting covers a late one");
+
+    // item 4: changed hashes and parts
+    var applied426 = new Dictionary<string, (int Cap, bool Eye, bool Clamp)>(StringComparer.OrdinalIgnoreCase) { ["g1"] = (512, false, false), ["b1"] = (1024, false, false), ["z"] = (0, false, false) };
+    var wanted426 = new Dictionary<string, (int Cap, bool Eye, bool Clamp)>(StringComparer.OrdinalIgnoreCase) { ["G1"] = (512, false, false), ["g2"] = (256, false, false) };
+    var changed426 = TextureCapRules.ChangedHashes(applied426, wanted426);
+    Expect(changed426.Count == 2 && changed426.Contains("g2") && changed426.Contains("b1") && !changed426.Contains("g1") && !changed426.Contains("z"),
+        "426: changed = new or different live caps plus removed live caps (cap 0 ignored, case-insensitive)");
+    Expect(TextureCapRules.ChangedHashes(null, wanted426).Count == 2, "426: nothing applied yet: every wanted cap is a change");
+    var tightened = new Dictionary<string, (int Cap, bool Eye, bool Clamp)>(StringComparer.OrdinalIgnoreCase) { ["g1"] = (256, false, false) };
+    var clampFlip = new Dictionary<string, (int Cap, bool Eye, bool Clamp)>(StringComparer.OrdinalIgnoreCase) { ["g1"] = (512, false, true) };
+    Expect(TextureCapRules.ChangedHashes(applied426, tightened).Contains("g1") && TextureCapRules.ChangedHashes(applied426, clampFlip).Contains("g1"),
+        "426: a different cap (or clamp/eye key) on the same hash is a change");
+    var parts426 = new Dictionary<string, TexturePart>(StringComparer.OrdinalIgnoreCase) { ["b1"] = TexturePart.Body, ["g2"] = TexturePart.Weapon };
+    Expect(TextureCapRules.PartsOf(changed426, parts426) == (true, true), "426: a weapon change counts as gear, a body change as body");
+    Expect(TextureCapRules.PartsOf(new[] { "unknown" }, parts426) == (true, false) && TextureCapRules.PartsOf(Array.Empty<string>(), parts426) == (false, false),
+        "426: unknown hashes count as gear; no changes, no parts");
+
+    // item 4: first-apply hold only for unseen textures, not when the queue is deep (L-2); G16: no textures -> no hold
+    Expect(TextureCapRules.ShouldHoldFirst(true, false, true, 3, 0), "426: unseen textures with a short queue are held");
+    Expect(!TextureCapRules.ShouldHoldFirst(true, false, true, 0, 0), "426 (G16): no unseen textures (returning pair, or no textures) -> no hold");
+    Expect(!TextureCapRules.ShouldHoldFirst(true, false, true, 3, TextureCapRules.MaxQueueForHold), "426 (L-2): a deep cap queue -> no hold");
+    Expect(TextureCapRules.ShouldHoldFirst(true, false, true, 1, TextureCapRules.MaxQueueForHold - 1), "426: just under the queue limit still holds");
+    Expect(!TextureCapRules.ShouldHoldFirst(false, false, true, 3, 0) && !TextureCapRules.ShouldHoldFirst(true, true, true, 3, 0) && !TextureCapRules.ShouldHoldFirst(true, false, false, 3, 0),
+        "426: cap off, exempt pair, or an apply that does not set files -> no hold");
+
+    // item 4: persisted decision store, invalidated by the settings signature
+    var tiers426 = new[] { new TextureCapTiers.Tier(512, true, 10f), new TextureCapTiers.Tier(1024, false, 30f) };
+    var sigA = TextureCapRules.ConfigSignature(true, true, 4096, 2048, 0, tiers426);
+    Expect(sigA != TextureCapRules.ConfigSignature(true, true, 4096, 2048, 1, tiers426), "426: the scope is part of the signature");
+    Expect(sigA != TextureCapRules.ConfigSignature(true, true, 2048, 2048, 0, tiers426) && sigA != TextureCapRules.ConfigSignature(false, true, 4096, 2048, 0, tiers426)
+        && sigA != TextureCapRules.ConfigSignature(true, true, 4096, 1024, 0, tiers426)
+        && sigA != TextureCapRules.ConfigSignature(true, true, 4096, 2048, 0, new[] { new TextureCapTiers.Tier(512, true, 12f), tiers426[1] }),
+        "426: clamp size, cap on/off, eye max and tier cm are part of the signature");
+    Expect(sigA == TextureCapRules.ConfigSignature(true, true, 4096, 2048, 0, tiers426), "426: the same settings give the same signature");
+    var store = new CapDecisionStore();
+    store.UseSignature(sigA);
+    store.Put("U1", new Dictionary<string, StoredDecision> { ["h1"] = new(512, false, false, TexturePart.Gear), ["h2"] = new(0, false, false, TexturePart.Body) });
+    var got = store.Get("U1", new[] { "H1", "h2", "h3", "h4" });
+    Expect(got.Decisions.Count == 2 && got.Decisions["h1"].Cap == 512 && got.Decisions["h2"].Part == TexturePart.Body && got.Unseen == 2,
+        "427 (L-2): stored decisions come back (case-insensitive); a hash with no stored decision (no separate seen set any more) is unseen");
+    Expect(store.Get("U2", new[] { "h1" }).Unseen == 1 && store.Get("U2", new[] { "h1" }).Decisions.Count == 0, "426: decisions are per pair");
+    var json = store.ToJson();
+    Expect(!store.Dirty, "426: saving clears the dirty flag");
+    var loaded = CapDecisionStore.FromJson(json);
+    loaded.UseSignature(sigA);
+    Expect(loaded.Get("U1", new[] { "h1" }).Decisions.Count == 1 && !loaded.Dirty, "426: the store survives a save/load under the same settings");
+    loaded.UseSignature(TextureCapRules.ConfigSignature(true, true, 4096, 2048, 1, tiers426));
+    Expect(loaded.Get("U1", new[] { "h1" }).Decisions.Count == 0 && loaded.Get("U1", new[] { "h1" }).Unseen == 1 && loaded.Dirty,
+        "426: a settings change (scope) drops every stored decision");
+    Expect(CapDecisionStore.FromJson("{not json").PairCount == 0 && CapDecisionStore.FromJson(null).PairCount == 0 && CapDecisionStore.FromJson("").PairCount == 0,
+        "426: a broken or missing store loads empty");
+    var bad = CapDecisionStore.FromJson("{\"Signature\":\"s\",\"Decisions\":{\"U\":{\"h\":[99999,0,0,0],\"k\":[512,0,0,9],\"ok\":[256,1,0,2]}},\"Seen\":{}}");
+    bad.UseSignature("s");
+    var badGot = bad.Get("U", new[] { "h", "k", "ok" });
+    Expect(badGot.Decisions.Count == 1 && badGot.Decisions["ok"].Eye && badGot.Decisions["ok"].Part == TexturePart.Body, "426: out-of-range stored entries are ignored");
+    var big = new CapDecisionStore();
+    big.UseSignature("s");
+    for (var i = 0; i < CapDecisionStore.MaxPairs; i++) big.Put("P" + i, new Dictionary<string, StoredDecision>());
+    Expect(big.PairCount == CapDecisionStore.MaxPairs, "426: the store holds up to MaxPairs pairs");
+    big.Put("PX", new Dictionary<string, StoredDecision>());
+    Expect(big.PairCount == 1, "426: past MaxPairs the store starts over");
+
+    // item 6: running VRAM savings
+    var ledger = new SavingsLedger();
+    Expect(ledger.Add("h1_512.tex", TexturePart.Gear, 4000, 1000) == 3000 && ledger.Add("h1_512.tex", TexturePart.Gear, 4000, 1000) == 0,
+        "426: a copy counts once per session");
+    Expect(ledger.Add("w_1024.tex", TexturePart.Weapon, 2000, 500) == 1500 && ledger.Add("b_1024.tex", TexturePart.Body, 10000, 2500) == 7500,
+        "426: weapon and body copies count");
+    Expect(ledger.SessionGear == 4500 && ledger.SessionBody == 7500 && ledger.TotalGear == 4500 && ledger.TotalBody == 7500 && ledger.SessionTextures == 3,
+        "426: weapons go to gear; body is split out; totals follow");
+    Expect(ledger.Add("same.tex", TexturePart.Gear, 1000, 1000) == 0 && ledger.Add("", TexturePart.Gear, 9, 1) == 0, "426: a copy that saves nothing (or has no key) is not counted");
+    var ledgerJson = ledger.ToJson();
+    var ledger2 = SavingsLedger.FromJson(ledgerJson);
+    Expect(ledger2.TotalGear == 4500 && ledger2.TotalBody == 7500 && ledger2.SessionGear == 0 && ledger2.SessionTextures == 0, "426: totals persist; the session starts at 0");
+    ledger2.Add("h1_512.tex", TexturePart.Gear, 4000, 1000);
+    Expect(ledger2.TotalGear == 7500 && ledger2.SessionGear == 3000, "426: a new session adds to the total");
+    ledger2.ResetTotals();
+    Expect(ledger2.TotalGear == 3000 && ledger2.TotalBody == 0, "426: reset starts the total over from this session");
+    Expect(SavingsLedger.FromJson("{\"TotalGear\":-5,\"TotalBody\":7}").TotalGear == 0 && SavingsLedger.FromJson("garbage").TotalBody == 0, "426: a broken or negative total loads as 0");
+
+    // item 5: light reapply / cap refresh rules
+    var full = ReapplyModeRule.Merge(PSyncReapplyMode.None, force: true, light: false, capRefresh: false);
+    Expect(full == PSyncReapplyMode.Full, "426: a forced non-light request is full");
+    var lightOnly = ReapplyModeRule.Merge(PSyncReapplyMode.None, true, true, false);
+    Expect(lightOnly == PSyncReapplyMode.Light, "426: a light request is light");
+    Expect(ReapplyModeRule.Merge(PSyncReapplyMode.Full, true, true, false) == (PSyncReapplyMode.Full | PSyncReapplyMode.Light), "426: a pending full request is kept");
+    Expect(ReapplyModeRule.Merge(PSyncReapplyMode.None, false, false, true) == PSyncReapplyMode.CapRefresh && ReapplyModeRule.Merge(PSyncReapplyMode.None, false, false, false) == PSyncReapplyMode.None,
+        "426: a cap refresh is not forced; a plain non-forced request adds nothing");
+    Expect(ReapplyModeRule.IsLight(lightOnly, true, false, false, false, true, true), "426: same data, still drawn with its collection -> light (no mods, no redraw)");
+    Expect(!ReapplyModeRule.IsLight(lightOnly, false, false, false, false, true, true), "426: new data -> full");
+    Expect(!ReapplyModeRule.IsLight(lightOnly, true, true, false, false, true, true), "426: a filter change -> full");
+    Expect(!ReapplyModeRule.IsLight(lightOnly, true, false, true, false, true, true), "426: an armed redraw -> full");
+    Expect(!ReapplyModeRule.IsLight(lightOnly, true, false, false, true, true, true), "426: forced mods pending -> full");
+    Expect(!ReapplyModeRule.IsLight(lightOnly, true, false, false, false, false, true), "426: not drawn with its temp collection (or unknown) -> full");
+    Expect(!ReapplyModeRule.IsLight(PSyncReapplyMode.Light | PSyncReapplyMode.Full, true, false, false, false, true, true) && !ReapplyModeRule.IsLight(PSyncReapplyMode.None, true, false, false, false, true, true),
+        "426: full wins over light; no light request -> not light");
+    Expect(ReapplyModeRule.IsCapRefresh(PSyncReapplyMode.CapRefresh, false, true, false, false), "426: cap refresh with the same data");
+    Expect(!ReapplyModeRule.IsCapRefresh(PSyncReapplyMode.CapRefresh, true, true, false, false) && !ReapplyModeRule.IsCapRefresh(PSyncReapplyMode.CapRefresh, false, false, false, false)
+        && !ReapplyModeRule.IsCapRefresh(PSyncReapplyMode.CapRefresh, false, true, true, false) && !ReapplyModeRule.IsCapRefresh(PSyncReapplyMode.CapRefresh, false, true, false, true)
+        && !ReapplyModeRule.IsCapRefresh(PSyncReapplyMode.CapRefresh | PSyncReapplyMode.Full, false, true, false, false),
+        "426: a forced apply, new data, a filter change, forced mods or a full request is not a cap refresh");
+    Expect(ReapplyModeRule.ResendMetaForCapRefresh(true, true, true, false, false), "426: cap refresh re-sends the meta mod (counter bump)");
+    Expect(!ReapplyModeRule.ResendMetaForCapRefresh(true, true, true, false, true), "426: no manipulation string -> nothing re-sent (caps on the next natural load)");
+    Expect(!ReapplyModeRule.ResendMetaForCapRefresh(false, true, true, false, false) && !ReapplyModeRule.ResendMetaForCapRefresh(true, false, true, false, false)
+        && !ReapplyModeRule.ResendMetaForCapRefresh(true, true, false, false, false) && !ReapplyModeRule.ResendMetaForCapRefresh(true, true, true, true, false),
+        "426: only the player, only a cap refresh, only after the files mod, not when the meta was just sent");
+    Expect(ReapplyModeRule.RestoreAfterFailure(PSyncReapplyMode.Light, PSyncReapplyMode.Full) == (PSyncReapplyMode.Light | PSyncReapplyMode.Full)
+        && ReapplyModeRule.RestoreAfterFailure(PSyncReapplyMode.None, PSyncReapplyMode.Light) == PSyncReapplyMode.None,
+        "426: a failed full apply puts Full back; a failed light one does not");
+    Expect(ReapplyModeRule.VisibilityWindow == TimeSpan.FromSeconds(2.5), "426: visibility flaps are debounced over 2.5 s");
+    Expect(!ManipRedrawRule.Redraw(false, "a", "a") && ManipRedrawRule.Redraw(true, "a", "a"), "426: an unchanged manipulation redraws only on a forced apply");
+
+    // item 7: L-1 across entries; C3 behavioural
+    var l1 = WhitelistedSoundPriority.ScdHashesOf(new (IEnumerable<string>?, string?)[] { (new[] { "sound/a.scd" }, "MIX"), (new[] { "chara/x.tex" }, "mix"), (new[] { "sound/b.scd", "sound/c.SCD" }, "SND") });
+    Expect(l1.Count == 1 && l1.Contains("snd") && !l1.Contains("mix"), "426 (L-1): a hash also used as a non-sound file in another entry is not boosted");
+    var wsp = new WhitelistedSoundPriority();
+    wsp.Set(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "sound/dj/loop.scd" }, "sigA", _ => true, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "SNDH" });
+    var hasAfterRematch = wsp.Has("sigB", _ => true);
+    Expect(hasAfterRematch && wsp.IsSoundFile("sndh"), "426 (C3): a re-match after a whitelist edit keeps the sound file hashes");
+
+    // pins: wiring
+    var h426F = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
+    var r426F = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.Reapply.cs");
+    var m426F = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationManager.cs");
+    var c426F = FindSource("PlayerSync", "Services", "TextureCap", "TextureCapService.cs");
+    var k426F = FindSource("PlayerSync", "Services", "TextureCap", "TextureSizeClassifier.cs");
+    var v426F = FindSource("PlayerSync", "Utils", "VariousExtensions.cs");
+    var cr426F = FindSource("PlayerSync", "Services", "Crowd", "PSyncCrowdService.cs");
+    var pm426F = FindSource("PlayerSync", "PlayerData", "Pairs", "Managers", "PairManager.cs");
+    var ui426F = FindSource("PlayerSync", "UI", "SettingsUi.TextureCap.cs");
+    var nm426F = FindSource("PlayerSync", "UI", "NoiseMakersUi.cs");
+    var dc426F = FindSource("PlayerSync", "Services", "TextureCap", "DownscaledTextureCache.cs");
+    var cfg426F = FindSource("PlayerSync", "Services", "VierAIConfig.cs");
+    Expect(new[] { h426F, r426F, m426F, c426F, k426F, v426F, cr426F, pm426F, ui426F, nm426F, dc426F, cfg426F }.All(f => f != null), "426 sources found");
+    if (new[] { h426F, r426F, m426F, c426F, k426F, v426F, cr426F, pm426F, ui426F, nm426F, dc426F, cfg426F }.All(f => f != null))
+    {
+        string Rd(string f) => File.ReadAllText(f).Replace("\r\n", "\n");
+        var h = Rd(h426F!); var r = Rd(r426F!); var m = Rd(m426F!); var c = Rd(c426F!); var k = Rd(k426F!); var v = Rd(v426F!);
+        var cr = Rd(cr426F!); var pm = Rd(pm426F!); var ui = Rd(ui426F!); var nm = Rd(nm426F!); var dc = Rd(dc426F!); var cfg = Rd(cfg426F!);
+        Expect(h.Contains("PSyncRequestVisibilityReapply();") && !h.Contains("Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: true));"),
+            "426: a visibility return asks for a light, debounced reapply (no plain forced reapply left)");
+        Expect(cr.Contains("pair.ReapplyCachedDataLight();") && !cr.Contains("pair.ReapplyCachedData(forced: true);"), "426: a lifted crowd hold reapplies light");
+        Expect(pm.Contains("pairs[i].ReapplyCachedDataLight(\"ReapplySweep\");") && !pm.Contains("pairs[i].ReapplyCachedData(forced: true);"), "426: the staggered sweep reapplies light");
+        Expect(m.Contains("Logger.LogInformation(\"Forced reapply of {pair} requested by {caller}\", msg.Pair.UserData.AliasOrUID, caller);") && m.Contains("msg.Pair.PSyncNoteReapplyRequest(msg.Force, msg.Light, msg.CapRefresh);"),
+            "427 (L-1): every non-light forced reapply is logged at INF with its caller; the request mode reaches the handler");
+        Expect(m.Contains("?.PSyncTextureCapRefresh(msg.GearChanged, msg.BodyChanged, msg.FromSettings));") && !m.Contains("?.ReapplyCachedData(forced: true));"),
+            "426: a cap-ready goes to the visible pair's cap refresh, never a plain forced reapply");
+        var vi = h.IndexOf("var psyncCapRefresh = ReapplyModeRule.IsCapRefresh(", StringComparison.Ordinal);
+        var dup = h.IndexOf("ForkIsDuplicateApply(characterData.DataHash.Value", StringComparison.Ordinal);
+        var same = h.IndexOf("&& !forceApplyCustomization && !filterChanged && !psyncCapRefresh)", StringComparison.Ordinal);
+        var capRet = h.IndexOf("dataApplication.CharacterDataToUpdate = new() { [ObjectKind.Player] = [PlayerChanges.ModFiles] };", StringComparison.Ordinal);
+        var forceOr = h.IndexOf("if (!psyncLight) _forceApplyMods |= forceApplyCustomization;", StringComparison.Ordinal);
+        Expect(vi > 0 && dup > vi && same > dup && capRet > same && forceOr > capRet, "426: Validate decides light/cap refresh before the skips; cap refresh sets only the files mod; light skips the forced mods");
+        Expect(!h.Contains("\n        _forceApplyMods |= forceApplyCustomization;"), "426: no unconditional forced-mods escalation left");
+        Expect(h.Contains("else if (ReapplyModeRule.ResendMetaForCapRefresh(objectKind == ObjectKind.Player, dataApplication.PSyncCapRefreshOnly,"),
+            "426: the cap refresh re-sends the meta mod after the files mod");
+        Expect(h.Contains("var psyncMode = PSyncTakeReapplyMode();") && h.Contains("PSyncRestoreReapplyMode(psyncMode);") && h.Contains("await PSyncCollectionIsOursAsync()"),
+            "426: the cached apply takes the request mode, checks the collection for light, and restores Full on failure");
+        Expect(h.Contains("if ((Interlocked.Exchange(ref _psyncSilenceRedrawOnce, 0) == 1) | (Interlocked.Exchange(ref _psyncReapplyRedrawOnce, 0) == 1))"),
+            "426/440: the silence redraw and reapply redraw are one-shot flags consumed without short-circuiting");
+        Expect(r.Contains("GetEffectiveCollectionOnFramework(chara.ObjectIndex) == collection.Value") && r.Contains("RunOnFrameworkThread"),
+            "426: the collection check runs on the framework thread");
+        Expect(r.Contains("TextureCapRules.Coalesce(_psyncLastVisibilityReapplyUtc, now, ReapplyModeRule.VisibilityWindow, _psyncVisibilityReapplyDelayed)")
+            && r.Contains("if (_psyncDisposed || !_isPairValid || !HasCachedData) return;"), "426: visibility flaps coalesce; the delayed one checks the pair is still there");
+        Expect(r.Contains("TextureCapRules.Plan(gearChanged, bodyChanged, VierAIConfigStore.Current.TextureCapScope, allowBodyRedraw: !fromSettings)")
+            && r.Contains("Force: false, Caller: \"TextureCapRefresh\", CapRefresh: true"), "426: gear caps refresh non-forced; only the plan can redraw (body)");
+        Expect(v.Contains("if (ManipRedrawRule.Redraw(forceApplyMods, oldData.ManipulationData, newData.ManipulationData)) changes.Add(PlayerChanges.ForcedRedraw);"), "427 (M-2): a manipulation diff redraws when it touches RSP/EST/GMP/ATCH/SHP/ATR (or forced), else not");
+        Expect(c.Contains("if (!(_enqueuedByWait.TryRemove(user.UID, out var waited) && SameMap(waited, moddedPaths)))"), "426: no double enqueue after the first-apply wait");
+        Expect(c.Contains("var unseen = IsActive && !IsExempt(user) ? SeedFromStore(user.UID, moddedPaths) : 0;") && c.Contains("TextureCapRules.ShouldHoldFirst(IsActive, IsExempt(user), updatesModdedPaths, unseen, QueueLength)"),
+            "426: the hold uses unseen textures and the queue length");
+        Expect(c.Contains("if (hashes.Count == 0) return 0;"), "426 (G16): no textures -> nothing unseen -> no hold");
+        Expect(c.Contains("PublishReady(job.Uid, gear, body, fromSettings);") && !c.Contains("_mediator.Publish(new TextureCapReadyMessage(job.Uid));"), "426: cap-ready goes through the coalescer");
+        Expect(c.Contains("if (commit) _ledger.Add(Path.GetFileName(smallPath), part, fullEst, smallEst);"), "426 / 442: savings count only copies an apply really put in use (GPU-estimated)");
+        Expect(c.Contains("_store.Put(job.Uid,") && c.Contains("_store.UseSignature(CurrentSignature());"), "426: decisions persist under the settings signature");
+        Expect(!c.Contains("File.Replace(") && !c.Contains("ResolvedFilepath") && !c.Contains("FileCacheManager"), "426: cache files are never replaced in place (copies stay in the downscaled folder)");
+        Expect(dc.Contains("if (!f.EndsWith(\".tex\", StringComparison.OrdinalIgnoreCase) && !f.EndsWith(\".tmp\", StringComparison.OrdinalIgnoreCase)) continue;"),
+            "426: deleting the copies keeps the decision store and the savings");
+        Expect(k.Contains("if (!scopeAllows && cap > 0) { cap = 0; reason = GearOnlyReason; byClamp = false; }") && k.Contains("var part = PartOfPaths(paths, texPart);")
+            && k.Contains("texPart[candidate] = TextureCapRules.Combine(texPart.GetValueOrDefault(candidate), ownerPart);"),
+            "426: the classifier takes the part from model, material and texture game paths and applies the scope");
+        Expect(cfg.Contains("public int TextureCapScope { get; set; } = 0;") && cfg.Contains("Try(nameof(VierAIConfig.TextureCapScope), el => target.TextureCapScope = el.GetInt32());"),
+            "426: the scope setting defaults to Gear only and is loaded");
+        var en = ui.IndexOf("ImGui.Checkbox(\"Enable texture size cap\", ref enabled)", StringComparison.Ordinal);
+        var sc = ui.IndexOf("ImGui.Combo(\"##texcapScope\", ref scope, TextureCapRules.ScopeLabels, TextureCapRules.ScopeLabels.Length)", StringComparison.Ordinal);
+        Expect(en > 0 && sc > en && ui.IndexOf("_uiShared.DrawHelpText(TextureCapRules.ScopeTooltip);", sc, StringComparison.Ordinal) > sc && ui.Contains("ImGui.SameLine();\n        var scope ="),
+            "426: the scope combo sits next to the Enable checkbox with a (?) tooltip");
+        Expect(ui.Contains("Smaller copies made:") && ui.Contains("this session") && ui.Contains("all time"), "426 / 442: the running smaller-copies totals show clearly labeled in the texture cap tab");
+        var wb = nm.IndexOf("var whiteState = new StrippedSounds.FilterState(", StringComparison.Ordinal);
+        Expect(wb > 0 && nm.IndexOf("_lastFilterState = whiteState;", wb, StringComparison.Ordinal) > wb
+            && nm.IndexOf("StrippedSounds.NewlyBlocked(pair.PSyncSoundPathsForBlacklist(), whiteBefore.Value, whiteState)", wb, StringComparison.Ordinal) > wb,
+            "426 (I-4): a whitelist edit runs NewlyBlocked and keeps the filter state current");
+        // 426 (I-1, mutant L7): the handler passes the sound hashes to Set
+        Expect(h.Contains("_psyncWhitelistedSound.Set(paths, NoiseFilter.WhitelistSignature(), NoiseFilter.IsWhitelisted, soundHashes)"), "426 (L7): the apply passes the sound hashes to the priority state");
+    }
+}
+
+// ===== 1.15.6.427 (426 audit M-1, M-2, L-1, L-2, mutants) =====
+{
+    // --- M-2: decode old and new meta ---
+    string Gz(byte[] raw)
+    {
+        using var ms = new MemoryStream();
+        using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, true)) gz.Write(raw, 0, raw.Length);
+        return Convert.ToBase64String(ms.ToArray());
+    }
+    byte[] Rec(int size, byte seed) { var b = new byte[size]; Array.Fill(b, seed); return b; }
+    // a META0001 blob: sections IMC(14) EQP(12) EQDP(8) EST(8) RSP(6), then the tail (GMP and newer)
+    string V1(byte[][]? imc = null, byte[][]? eqp = null, byte[][]? eqdp = null, byte[][]? est = null, byte[][]? rsp = null, byte[]? tail = null)
+    {
+        using var ms = new MemoryStream();
+        ms.WriteByte(1);
+        ms.Write(System.Text.Encoding.ASCII.GetBytes("META0001"));
+        foreach (var section in new[] { imc, eqp, eqdp, est, rsp })
+        {
+            ms.Write(BitConverter.GetBytes((section ?? []).Length));
+            foreach (var r in section ?? []) ms.Write(r);
+        }
+        if (tail != null) ms.Write(tail);
+        return Gz(ms.ToArray());
+    }
+    string V0(params (string Type, string Json)[] items)
+    {
+        var json = "[" + string.Join(",", items.Select(i => "{\"Type\":\"" + i.Type + "\",\"Manipulation\":" + i.Json + "}")) + "]";
+        return Gz(new byte[] { 0 }.Concat(System.Text.Encoding.UTF8.GetBytes(json)).ToArray());
+    }
+    var baseEqp = new[] { Rec(12, 1), Rec(12, 2) };
+    var baseV1 = V1(imc: [Rec(14, 1)], eqp: baseEqp, eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [Rec(6, 1)], tail: [9, 9, 9]);
+    Expect(!ManipDiffRule.NeedsRedraw(baseV1, baseV1) && !ManipDiffRule.NeedsRedraw(null, null) && !ManipDiffRule.NeedsRedraw("", null), "427 (M-2): identical or both-empty meta -> no redraw");
+    Expect(!ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 1)], eqp: [Rec(12, 7), Rec(12, 8), Rec(12, 9)], eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [Rec(6, 1)], tail: [9, 9, 9])),
+        "427 (M-2): an EQP-only change stays no-redraw");
+    Expect(!ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 1)], eqp: baseEqp, eqdp: [Rec(8, 5), Rec(8, 6)], est: [Rec(8, 1)], rsp: [Rec(6, 1)], tail: [9, 9, 9])),
+        "427 (M-2): an EQDP-only change stays no-redraw");
+    Expect(!ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 4)], eqp: baseEqp, eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [Rec(6, 1)], tail: [9, 9, 9])),
+        "427 (M-2): an IMC-only change stays no-redraw");
+    Expect(!ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 4)], eqp: [Rec(12, 3)], eqdp: [Rec(8, 3)], est: [Rec(8, 1)], rsp: [Rec(6, 1)], tail: [9, 9, 9])),
+        "427 (M-2): IMC + EQP + EQDP together stay no-redraw");
+    Expect(!ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 1)], eqp: baseEqp.Reverse().ToArray(), eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [Rec(6, 1)], tail: [9, 9, 9])),
+        "427 (M-2): the same records in another order are no change");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 1)], eqp: baseEqp, eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [Rec(6, 2)], tail: [9, 9, 9])), "427 (M-2): an RSP change redraws");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 1)], eqp: baseEqp, eqdp: [Rec(8, 1)], est: [Rec(8, 2)], rsp: [Rec(6, 1)], tail: [9, 9, 9])), "427 (M-2): an EST change redraws");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 1)], eqp: baseEqp, eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [Rec(6, 1)], tail: [9, 9, 8])),
+        "427 (M-2): a change after the RSP section (GMP/ATCH/SHP/ATR) redraws");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 1)], eqp: baseEqp, eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [Rec(6, 1)])), "427 (M-2): dropping the tail redraws");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, V1(imc: [Rec(14, 1)], eqp: baseEqp, eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [], tail: [9, 9, 9])), "427 (M-2): removing the RSP entry redraws");
+    Expect(ManipDiffRule.NeedsRedraw(null, V1(rsp: [Rec(6, 1)])) && ManipDiffRule.NeedsRedraw(V1(est: [Rec(8, 1)]), ""), "427 (M-2): adding or removing an RSP/EST entry from nothing redraws");
+    Expect(!ManipDiffRule.NeedsRedraw(null, V1(eqp: baseEqp)) && !ManipDiffRule.NeedsRedraw(V1(imc: [Rec(14, 1)]), null), "427 (M-2): adding or removing only EQP/IMC entries does not redraw");
+    // JSON (version 0) blobs, per type
+    string Mk(string type, int n) => V0(("Eqp", "{\"id\":1}"), (type, "{\"v\":" + n + "}"));
+    foreach (var quiet in new[] { "Eqp", "Eqdp", "Imc", "GlobalEqp", "SomethingNew" })
+        Expect(!ManipDiffRule.NeedsRedraw(Mk(quiet, 1), Mk(quiet, 2)), $"427 (M-2): a JSON {quiet} change stays no-redraw");
+    foreach (var loud in new[] { "Rsp", "Est", "Gmp", "Atch", "Shp", "Atr" })
+        Expect(ManipDiffRule.NeedsRedraw(Mk(loud, 1), Mk(loud, 2)), $"427 (M-2): a JSON {loud} change redraws");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, V0(("Rsp", "{\"v\":1}"))), "427 (M-2): two different formats can't be compared -> redraw");
+    // anything undecodable redraws (the old behaviour)
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, "not base64!!") && ManipDiffRule.NeedsRedraw("QUJD", baseV1), "427 (M-2): not base64 / not gzip -> redraw");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, Gz(new byte[] { 2, 1, 2, 3 })), "427 (M-2): an unknown version -> redraw");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, Gz(new byte[] { 1 }.Concat(System.Text.Encoding.ASCII.GetBytes("META0002")).Concat(new byte[40]).ToArray())), "427 (M-2): a wrong header -> redraw");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, Gz(new byte[] { 1 }.Concat(System.Text.Encoding.ASCII.GetBytes("META0001")).Concat(BitConverter.GetBytes(1000000)).ToArray())), "427 (M-2): a section count past the data -> redraw");
+    Expect(ManipDiffRule.NeedsRedraw(baseV1, Gz(new byte[] { 1 }.Concat(System.Text.Encoding.ASCII.GetBytes("META0001")).Concat(BitConverter.GetBytes(-1)).ToArray())), "427 (M-2): a negative section count -> redraw");
+    Expect(ManipRedrawRule.Redraw(false, baseV1, V1(rsp: [Rec(6, 3)])) && !ManipRedrawRule.Redraw(false, baseV1, V1(imc: [Rec(14, 1)], eqp: [Rec(12, 5)], eqdp: [Rec(8, 1)], est: [Rec(8, 1)], rsp: [Rec(6, 1)], tail: [9, 9, 9]))
+        && ManipRedrawRule.Redraw(true, baseV1, baseV1), "427 (M-2): ManipRedrawRule = forced || decoded meta diff");
+
+    // PFAF-27: a tiny manip-only diff never redraws unless it touches a listed type (a looping DJ must not be redrawn by it)
+    Expect(!ManipRedrawRule.Redraw(false, V0(("Imc", "{\"a\":1}"), ("Eqp", "{\"a\":1}")), V0(("Imc", "{\"a\":2}"), ("Eqp", "{\"a\":1}"), ("Eqdp", "{\"a\":1}"), ("GlobalEqp", "{\"a\":1}"))),
+        "427 (PFAF-27): IMC/EQP/EQDP/GlobalEqp-only diffs never redraw");
+    Expect(!ManipRedrawRule.Redraw(false, V0(("Eqp", "{\"a\":1}")), V0(("Eqp", "{\"a\":1}"), ("MadeUpType", "{\"a\":1}"))), "427 (PFAF-27): a type that is not listed never redraws");
+    Expect(ManipRedrawRule.Redraw(false, V0(("Eqp", "{\"a\":1}")), V0(("Eqp", "{\"a\":1}"), ("Rsp", "{\"a\":1}"))) && ManipRedrawRule.Redraw(false, V0(("Eqp", "{\"a\":1}")), V0(("Eqp", "{\"a\":1}"), ("Atr", "{\"a\":1}"))),
+        "427 (PFAF-27): only the listed types (RSP, EST, GMP, ATCH, SHP, ATR) redraw");
+    Expect(!ManipRedrawRule.Redraw(false, V0(("Rsp", "{\"a\":1}")), V0(("Rsp", "{\"a\":1}"), ("Imc", "{\"a\":9}"))), "427 (PFAF-27): an IMC change next to an unchanged RSP does not redraw");
+
+    // --- M-1: files-dirty tracker and the light gate ---
+    var t1 = new FilesDirtyTracker();
+    Expect(t1.IsDirty, "427 (M-1): a pair that never applied its files is dirty");
+    t1.MarkApplied(t1.Take());
+    Expect(!t1.IsDirty, "427 (M-1): after a full apply the pair is clean");
+    t1.MarkDirty();
+    Expect(t1.IsDirty, "427 (M-1): an eviction marks the pair dirty");
+    t1.MarkApplied(t1.Take());
+    Expect(!t1.IsDirty, "427 (M-1): the next full apply clears it");
+    var before = t1.Take();
+    t1.MarkDirty(); // an eviction while the apply runs
+    t1.MarkApplied(before);
+    Expect(t1.IsDirty, "427 (M-1): an eviction during an apply is not lost");
+    t1.MarkApplied(t1.Take());
+    var t2 = new FilesDirtyTracker();
+    t2.MarkApplied(t2.Take());
+    Expect(!t1.IsDirty && !t2.IsDirty, "427 (M-1): two clean pairs");
+    FilesDirtyTracker.BumpGlobal(); // ClearAll / cache cleanup
+    Expect(t1.IsDirty && t2.IsDirty, "427 (M-1): ClearAll or a cache cleanup marks every pair dirty");
+    var beforeG = t1.Take();
+    FilesDirtyTracker.BumpGlobal();
+    t1.MarkApplied(beforeG);
+    Expect(t1.IsDirty, "427 (M-1): a cleanup during an apply is not lost");
+    t1.MarkApplied(t1.Take());
+    Expect(!t1.IsDirty, "427 (M-1): a full apply after the cleanup clears it");
+    Expect(ReapplyModeRule.FilesIntact(true, false, true), "427 (M-1): nothing missing, nothing dirty, all paths exist -> files intact");
+    Expect(!ReapplyModeRule.FilesIntact(false, false, true), "427 (M-1): MissingFiles not empty -> not intact (full)");
+    Expect(!ReapplyModeRule.FilesIntact(true, true, true), "427 (M-1): files marked dirty -> not intact (full)");
+    Expect(!ReapplyModeRule.FilesIntact(true, false, false), "427 (M-1): an applied path is gone -> not intact (full)");
+    Expect(!ReapplyModeRule.FilesIntact(false, true, false), "427 (M-1): all three wrong -> not intact");
+    var present = new HashSet<string> { "/c/a.tex", "/c/b.mdl" };
+    Expect(ReapplyModeRule.AppliedFilesExist(["/c/a.tex", "/c/b.mdl"], present.Contains) && ReapplyModeRule.AppliedFilesExist([], present.Contains)
+        && !ReapplyModeRule.AppliedFilesExist(["/c/a.tex", "/c/gone.tex"], present.Contains) && !ReapplyModeRule.AppliedFilesExist(["/c/gone.tex"], present.Contains),
+        "427 (M-1): the File.Exists pass fails on the first missing applied path; no files is fine");
+    var lt = PSyncReapplyMode.Light;
+    Expect(ReapplyModeRule.IsLight(lt, true, false, false, false, true, true) && !ReapplyModeRule.IsLight(lt, true, false, false, false, true, false),
+        "427 (M-1): a light reapply needs intact files; without them it is full");
+    Expect(!ReapplyModeRule.RedrawArmed(false, false) && ReapplyModeRule.RedrawArmed(true, false) && ReapplyModeRule.RedrawArmed(false, true) && ReapplyModeRule.RedrawArmed(true, true),
+        "427 (mutant): an armed redraw is either the redraw flag or the blacklist silence flag");
+    Expect(!ReapplyModeRule.IsLight(lt, true, false, ReapplyModeRule.RedrawArmed(false, true), false, true, true)
+        && !ReapplyModeRule.IsLight(lt, true, false, ReapplyModeRule.RedrawArmed(true, false), false, true, true)
+        && ReapplyModeRule.IsLight(lt, true, false, ReapplyModeRule.RedrawArmed(false, false), false, true, true),
+        "427 (mutant): the silence flag makes a light reapply full");
+
+    // --- PFAF-27: settle re-check before a sound-only restart, expanded verify log ---
+    Expect(SoundOnlyRefreshRule.PromoteAtSettle(true, true, false), "427 (PFAF-27): sound-only, pair there, not in a looping emote at the settle (mode Normal) -> one forced redraw");
+    Expect(!SoundOnlyRefreshRule.PromoteAtSettle(true, true, true), "427 (PFAF-27): still looping at the settle -> the restart goes ahead (no redraw)");
+    Expect(!SoundOnlyRefreshRule.PromoteAtSettle(true, false, false), "427 (PFAF-27): the pair is gone at the settle -> nothing to redraw");
+    Expect(!SoundOnlyRefreshRule.PromoteAtSettle(false, true, false), "427 (PFAF-27): an apply that was not a sound-only no-redraw one is left alone (no redraw loop)");
+    Expect(SoundOnlyRefreshRule.DescribeScdHeader("SEDBSSCF"u8, 1234) == "len=1234 magic=ok" && SoundOnlyRefreshRule.DescribeScdHeader("XXXXXXXX"u8, 5) == "len=5 magic=bad"
+        && SoundOnlyRefreshRule.DescribeScdHeader("SED"u8, 3) == "len=3 magic=bad", "427 (PFAF-27): the resolved .scd is described by size and header magic");
+    Expect(SoundOnlyRefreshRule.DescribeScdFile(null) == "none" && SoundOnlyRefreshRule.DescribeScdFile("no-such-dir-for-test/none.scd") == "missing", "427 (PFAF-27): a missing or absent resolved file is named, not thrown");
+    var vTicket = SoundOnlyVerifier.Shared.Arm(777UL, new Dictionary<string, string> { ["sound/a.scd"] = "HASHA", ["sound/b.scd"] = "HASHB" });
+    Expect(SoundOnlyVerifier.Shared.Observe(777UL, "sound/b.scd", "/c/hashb.scd") && vTicket.MatchedGamePath == "sound/b.scd" && vTicket.MatchedFilePath == "/c/hashb.scd" && vTicket.Expected.Count == 2,
+        "427 (PFAF-27): the verify ticket keeps every expected .scd and the file the matched one resolved to");
+    SoundOnlyVerifier.Shared.Disarm(vTicket);
+
+    // --- mutant: the PublishReady fold ---
+    var fold1 = TextureCapRules.FoldReady((true, false, true), false, true, true);
+    Expect(fold1 == (true, true, true), "427 (mutant): gear and body changes add up; settings stays when every message was a settings change");
+    Expect(TextureCapRules.FoldReady((true, false, true), false, true, false).FromSettings == false, "427 (mutant): a real change folded into a settings one is not a settings change");
+    Expect(TextureCapRules.FoldReady((true, false, false), false, true, true).FromSettings == false, "427 (mutant): a settings change folded into a real one is not a settings change");
+    Expect(TextureCapRules.FoldReady((false, false, false), false, false, false).FromSettings == false && TextureCapRules.FoldReady((true, true, true), true, true, true).FromSettings,
+        "427 (mutant): only settings + settings stays settings");
+    Expect(TextureCapRules.FoldReady((false, true, true), true, false, true) == (true, true, true) && TextureCapRules.FoldReady((false, false, true), false, false, true) == (false, false, true),
+        "427: the fold keeps what was waiting and adds the new change");
+
+    // --- L-2: decision store ---
+    var s2 = new CapDecisionStore();
+    s2.UseSignature("sig");
+    s2.Put("U1", new Dictionary<string, StoredDecision> { ["a"] = new(512, false, false, TexturePart.Gear), ["b"] = new(0, false, false, TexturePart.Body) });
+    var j2 = s2.ToJson();
+    Expect(!j2.Contains("Seen", StringComparison.Ordinal) && s2.EntryCount == 2, "427 (L-2): no duplicate seen set is stored");
+    var old = CapDecisionStore.FromJson("{\"Signature\":\"sig\",\"Decisions\":{\"U1\":{\"a\":[512,0,0,0]}},\"Seen\":{\"U1\":[\"a\",\"zzz\"]}}");
+    old.UseSignature("sig");
+    Expect(old.Get("U1", new[] { "a", "zzz" }) is { Unseen: 1 } g2 && g2.Decisions.Count == 1, "427 (L-2): an old file with a Seen list still loads (the list is ignored)");
+    var many = new Dictionary<string, StoredDecision>();
+    for (var i = 0; i < CapDecisionStore.MaxPerPair + 500; i++) many["h" + i] = new(256, false, false, TexturePart.Gear);
+    var s3 = new CapDecisionStore();
+    s3.UseSignature("s");
+    s3.Put("big", many);
+    Expect(s3.EntryCount == CapDecisionStore.MaxPerPair, "427 (L-2): one pair keeps at most MaxPerPair decisions");
+    var perPairFull = new Dictionary<string, StoredDecision>();
+    for (var i = 0; i < CapDecisionStore.MaxPerPair; i++) perPairFull["h" + i] = new(256, false, false, TexturePart.Gear);
+    var s4 = new CapDecisionStore();
+    s4.UseSignature("s");
+    var fits = CapDecisionStore.MaxEntries / CapDecisionStore.MaxPerPair;
+    for (var i = 0; i < fits; i++) s4.Put("P" + i, perPairFull);
+    Expect(s4.PairCount == fits && s4.EntryCount == fits * CapDecisionStore.MaxPerPair && s4.EntryCount <= CapDecisionStore.MaxEntries, "427 (L-2): the store holds decisions up to MaxEntries in total");
+    s4.Put("P0", perPairFull);
+    Expect(s4.PairCount == fits && s4.EntryCount == fits * CapDecisionStore.MaxPerPair, "427 (L-2): replacing a pair does not double count it");
+    s4.Put("PX", perPairFull);
+    Expect(s4.PairCount == 1 && s4.EntryCount == CapDecisionStore.MaxPerPair && s4.Get("PX", new[] { "h1" }).Decisions.Count == 1, "427 (L-2): past MaxEntries the store starts over with the new pair");
+    var loadedBig = CapDecisionStore.FromJson(s4.ToJson());
+    Expect(loadedBig.EntryCount == CapDecisionStore.MaxPerPair, "427 (L-2): the entry count survives a save/load");
+    var many2 = new Dictionary<string, StoredDecision>();
+    for (var i = 0; i < 3000; i++) many2["h" + i] = new(256, false, false, TexturePart.Gear);
+    var sx = new CapDecisionStore();
+    sx.UseSignature("s");
+    var errors = 0;
+    var stop = false;
+    var writer = Task.Run(() => { var n = 0; while (!stop) { try { sx.Put("W" + (n++ % 20), many2); } catch { errors++; } } });
+    var saver = Task.Run(() => { for (var i = 0; i < 40; i++) { try { var js = sx.ToJson(); if (CapDecisionStore.FromJson(js).PairCount < 0) errors++; } catch { errors++; } } });
+    saver.Wait();
+    stop = true;
+    writer.Wait();
+    Expect(errors == 0, "427 (L-2): saving a snapshot while pairs are being stored works");
+
+    // --- pins ---
+    string? F(params string[] parts) => FindSource(parts);
+    var hF = F("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
+    var rF = F("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.Reapply.cs");
+    var psF = F("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.PSync.cs");
+    var mF = F("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationManager.cs");
+    var cF = F("PlayerSync", "Services", "TextureCap", "TextureCapService.cs");
+    var rulesF = F("PlayerSync", "Services", "TextureCap", "TextureCapRules.cs");
+    var dcF = F("PlayerSync", "Services", "TextureCap", "DownscaledTextureCache.cs");
+    var fcF = F("PlayerSync", "FileCache", "FileCacheManager.cs");
+    Expect(new[] { hF, rF, psF, mF, cF, rulesF, dcF, fcF }.All(f => f != null), "427 sources found");
+    if (new[] { hF, rF, psF, mF, cF, rulesF, dcF, fcF }.All(f => f != null))
+    {
+        string Rd(string f) => File.ReadAllText(f).Replace("\r\n", "\n");
+        var h = Rd(hF!); var r = Rd(rF!); var ps = Rd(psF!); var m = Rd(mF!); var c = Rd(cF!); var rules = Rd(rulesF!); var dc = Rd(dcF!); var fc = Rd(fcF!);
+        // M-1
+        Expect(h.Contains("var filesIntact = wantsLight && await PSyncFilesIntactAsync().ConfigureAwait(false);")
+            && h.Contains("forceApplyCustomization, psyncMode, collectionOurs, filesIntact)"), "427 (M-1): the cached reapply checks the files before it may go light");
+        Expect(h.Contains("dataApplication.PSyncCollectionOurs, dataApplication.PSyncFilesIntact);") && h.Contains("PSyncFilesIntact = psyncFilesIntact,"),
+            "427 (M-1): Validate's light decision includes the files check");
+        Expect(h.Contains("ReapplyModeRule.RedrawArmed(Volatile.Read(ref _redrawOnNextApplication) != 0, Volatile.Read(ref _psyncSilenceRedrawOnce) != 0, Volatile.Read(ref _psyncReapplyRedrawOnce) != 0)"),
+            "427/440 (mutant): the light decision counts the blacklist silence and one-shot reapply redraw flags as armed redraws");
+        Expect(r.Contains("if (!MissingFiles.IsEmpty || _psyncFilesTracker.IsDirty) return false;")
+            && r.Contains("ReapplyModeRule.AppliedFilesExist(files, File.Exists)")
+            && r.Contains("return ReapplyModeRule.FilesIntact(MissingFiles.IsEmpty, _psyncFilesTracker.IsDirty, allExist);"), "427 (M-1): missing files, the dirty flag and the File.Exists pass all gate the light path");
+        Expect(h.Contains("if (toDownloadReplacements.Count == 0)\n            {\n                // 1.15.6.427 (426 audit M-1): nothing is missing any more; a stale entry from an earlier apply must not block light reapplies.\n                MissingFiles.Clear();"),
+            "427 (M-1): a full apply with nothing missing clears MissingFiles");
+        Expect(h.Contains("_psyncAppliedFiles = moddedPathsData.Where(kv => appliedFileGamePaths.Contains(kv.Key)).Select(kv => kv.Value)")
+            && h.Contains("_psyncFilesTracker.MarkApplied(dataApplication.PSyncFilesSnap);") && h.Contains("PSyncFilesSnap = _psyncFilesTracker.Take(),"),
+            "427 (M-1): a full apply records its file paths and the dirty counters taken before it");
+        var evict = ps.IndexOf("private void PSyncRequestReapplyAfterEviction(string hash)", StringComparison.Ordinal);
+        Expect(evict > 0 && ps.IndexOf("_psyncFilesTracker.MarkDirty();", evict, StringComparison.Ordinal) > evict
+            && ps.IndexOf("_psyncFilesTracker.MarkDirty();", evict, StringComparison.Ordinal) < ps.IndexOf("Interlocked.Exchange(ref _psyncEvictReapplyPending, 1)", evict, StringComparison.Ordinal)
+            && ps.IndexOf("FilesDirtyTracker.BumpGlobal();", evict, StringComparison.Ordinal) > evict,
+            "427 (M-1): an eviction marks the files dirty before it checks whether the pair is visible");
+        Expect(c.Contains("public void ClearAll()\n    {\n        // 1.15.6.427 (426 audit M-1): the downscaled copies the temp mods point to are removed; no light reapply until a full apply.\n        MareSynchronos.PlayerData.Pairs.FilesDirtyTracker.BumpGlobal();")
+            && c.Contains("        SaveState();\n        MareSynchronos.PlayerData.Pairs.FilesDirtyTracker.BumpGlobal();\n    }"), "427 (M-1): ClearAll marks every pair's files dirty");
+        Expect(dc.Split("FilesDirtyTracker.BumpGlobal();").Length == 3, "427 (M-1): the downscaled copy prune and clear mark files dirty");
+        Expect(fc.Split("FilesDirtyTracker.BumpGlobal();").Length == 4, "427 (M-1): the cache cleanup, broken-file removal and cache wipe mark files dirty");
+        Expect(ps.Contains("{ File.Delete(entry.ResolvedFilepath); FilesDirtyTracker.BumpGlobal(); }"), "427 (M-1): a forced file delete marks files dirty");
+        // PFAF-27
+        var fkF = F("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.Fork.cs");
+        var esF = F("PlayerSync", "Services", "EmoteSoundRestart.cs");
+        Expect(fkF != null && esF != null, "427 fork/emote sources found");
+        if (fkF != null && esF != null)
+        {
+            var fk = Rd(fkF); var es = Rd(esF);
+            var chk = fk.IndexOf("if (SoundOnlyRefreshRule.PromoteAtSettle(soundOnlyNoRedraw, settle.Found, settle.Looping))", StringComparison.Ordinal);
+            var stopAt = fk.IndexOf("EmoteSoundRestart.TryStopLoopingEmote(Logger, address, who, out target", StringComparison.Ordinal);
+            var rd = fk.IndexOf("EmoteSoundRestart.IsLoopingEmote(address), EmoteSoundRestart.ReadMode(address))", StringComparison.Ordinal);
+            Expect(rd > 0 && chk > rd && stopAt > chk, "427 (PFAF-27): the emote state is read again at the settle, before the stop of the full restart");
+            var body = chk > 0 ? fk.Substring(chk, Math.Min(1200, fk.Length - chk)) : string.Empty;
+            Expect(body.Contains("SoundOnlyVerifier.Shared.Disarm(verifyTicket);") && body.Contains("Interlocked.Exchange(ref _psyncReapplyRedrawOnce, 1);")
+                && body.Contains("Pair.ReapplyCachedData(forced: true);") && body.Contains("return;"), "427/440 (PFAF-27): the promotion disarms the watchdog and asks for one reapply-scoped forced redraw, then skips the restart");
+            Expect(fk.Contains("if (fullRestart && soundOnlyNoRedraw)"), "427 (PFAF-27): the settle re-check only runs for a sound-only no-redraw apply");
+            Expect(fk.Contains("scds[{count}]={all} resolved={resolved}") && fk.Contains("mode={mode}") && fk.Contains("expected.Keys.Select(ApplyChangeSummary.TruncateGamePath)")
+                && fk.Contains("SoundOnlyRefreshRule.DescribeScdFile(resolvedFile)") && fk.Contains("ticket.Expected, ticket.MatchedFilePath);"),
+                "427 (PFAF-27): the soundonly-verify line has the pre-restart mode, every .scd, and the resolved file");
+            Expect(es.Contains("public static unsafe string ReadMode(nint address)"), "427 (PFAF-27): the mode can be read for the log");
+        }
+        // L-1
+        Expect(m.Contains("Logger.LogDebug(\"Forced reapply of {pair} requested by {caller} (light: no mods or redraw if unchanged)\", msg.Pair.UserData.AliasOrUID, caller);")
+            && !m.Contains("Forced reapply of {pair} requested by {caller}{light}") && !m.Contains("msg.Pair.PairUIDName"), "427 (L-1): light reapply requests log at Debug; none uses UID:character name");
+        Expect(h.Contains("Logger.LogDebug(\"[BASE-{appbase}] Reapply of {pair} is full, not light") && !h.Contains("Logger.LogInformation(\"[BASE-{appbase}] Reapply of {player} is full, not light"),
+            "427 (L-1): the full-not-light fallback logs at Debug with the alias or UID");
+        Expect(!r.Contains("Logger.LogInformation(\"Texture cap: refreshing") && r.Contains("Logger.LogInformation(\"Texture cap: {pair} body textures changed (Gear and bodies); one redraw so they reload\", Pair.UserData.AliasOrUID);"),
+            "427 (L-1): the cap lines use the alias or UID; the in-place refresh is Debug, the one redraw stays INF");
+        // L-2 and mutant fold
+        var toJson = rules.IndexOf("public string ToJson()", rules.IndexOf("class CapDecisionStore", StringComparison.Ordinal), StringComparison.Ordinal);
+        var ser = rules.IndexOf("return JsonSerializer.Serialize(new Dto(signature, snapshot));", toJson, StringComparison.Ordinal);
+        var lockEnd = rules.IndexOf("        }\n        try\n        {", toJson, StringComparison.Ordinal);
+        Expect(toJson > 0 && lockEnd > toJson && ser > lockEnd, "427 (L-2): the decision store serializes a snapshot after the lock is released");
+        Expect(c.Contains("_delayedReady[uid] = TextureCapRules.FoldReady(waiting, gear, body, fromSettings);") && !c.Contains("waiting.FromSettings &&"), "427 (mutant): PublishReady folds through the tested rule");
+        Expect(c.Contains("StringComparer.OrdinalIgnoreCase));\n        // What the pair can use now") && !c.Contains("caps.Keys);"), "427 (L-2): the cap job stores decisions only (no seen set)");
+    }
+}
+
+// 1.15.6.427 (PFAF-28): the stuck "+1 waiting" download queue
+{
+    // 1: tier slots no longer hold idle upper-tier shares
+    Expect(MareSynchronos.WebAPI.Files.TierSlots.Reserve(4) == null && MareSynchronos.WebAPI.Files.TierSlots.Allowances(4, new int[5]) == null, "427 (PFAF-28): below 5 slots there is no split");
+    string R(int total) => string.Join("/", MareSynchronos.WebAPI.Files.TierSlots.Reserve(total)!);
+    Expect(R(5) == "1/1/1/0/0" && R(10) == "1/1/1/0/0" && R(20) == "1/1/1/0/0", "427 (PFAF-28): the reserve is 3 slots for 5..23 slots, top tier first");
+    Expect(R(24) == "1/1/1/1/0" && R(30) == "2/1/1/1/0" && R(40) == "2/1/1/1/0" && R(100) == "2/1/1/1/0", "427 (PFAF-28): the reserve is at most 5 slots");
+    string A(int total, params int[] demand) => string.Join("/", MareSynchronos.WebAPI.Files.TierSlots.Allowances(total, demand)!);
+    Expect(A(20, 0, 0, 0, 0, 50) == "1/1/1/0/17", "427 (PFAF-28): an everyone-else crowd gets every slot except the reserve (17 of 20, not 7)");
+    Expect(A(20, 0, 0, 0, 0, 0) == "1/1/1/0/17", "427 (PFAF-28): idle shares are not kept back");
+    Expect(A(20, 1, 0, 0, 0, 50).StartsWith("1/"), "427 (PFAF-28): a newly arrived top-tier player has a slot while the crowd saturates the rest");
+    Expect(A(20, 5, 0, 0, 0, 30) == "5/1/1/0/13", "427 (PFAF-28): a tier with demand takes what it needs, the others keep their reserve");
+    Expect(A(20, 30, 0, 0, 0, 30) == "20/0/0/0/0", "427 (PFAF-28): a top tier's demand is capped by the total");
+    Expect(A(20, 0, 0, 0, 3, 0) == "1/1/1/3/14", "427 (PFAF-28): the direct tier claws up to its demand");
+    var sumsOk = true;
+    var rnd = new Random(427);
+    for (var total = 5; total <= 40; total++)
+        for (var n = 0; n < 50; n++)
+        {
+            var d = new int[5]; for (var i = 0; i < 5; i++) d[i] = rnd.Next(0, 3) == 0 ? 0 : rnd.Next(0, 45);
+            var al = MareSynchronos.WebAPI.Files.TierSlots.Allowances(total, d)!;
+            if (al.Sum() != total || al.Any(x => x < 0)) sumsOk = false;
+        }
+    Expect(sumsOk, "427 (PFAF-28): the allowances always add up to the total and are never negative");
+    Expect(MareSynchronos.WebAPI.Files.TierSlots.Describe(20).Contains("reserve 1/1/1/0") && MareSynchronos.WebAPI.Files.TierSlots.Describe(3).StartsWith("no split"), "427 (PFAF-28): the description names the reserve");
+
+    // 2: a slot handed to a waiter that was cancelled goes back
+    {
+        var log = new List<string>();
+        Expect(MareSynchronos.WebAPI.Files.SlotHandoff.Complete(() => true, () => log.Add("forget"), () => log.Add("release")) && log.Count == 0, "427 (PFAF-28): a waiter that gets the slot keeps it");
+        var got = MareSynchronos.WebAPI.Files.SlotHandoff.Complete(() => false, () => log.Add("forget"), () => log.Add("release"));
+        Expect(!got && string.Join(",", log) == "forget,release", "427 (PFAF-28): when the waiter was cancelled first the holder is forgotten and the slot is released");
+        var tcs = new TaskCompletionSource();
+        tcs.TrySetCanceled();
+        log.Clear();
+        Expect(!MareSynchronos.WebAPI.Files.SlotHandoff.Complete(() => tcs.TrySetResult(), () => log.Add("forget"), () => log.Add("release")) && log.Count == 2, "427 (PFAF-28): a real cancelled task source takes the release path");
+    }
+    var qF = FindSource("PlayerSync", "WebAPI", "Files", "DownloadPriorityQueue.cs");
+    var orF = FindSource("PlayerSync", "WebAPI", "Files", "FileTransferOrchestrator.cs");
+    var fmF = FindSource("PlayerSync", "WebAPI", "Files", "FileDownloadManager.cs");
+    var uiF = FindSource("PlayerSync", "UI", "DownloadUi.cs");
+    Expect(qF != null && orF != null && fmF != null && uiF != null, "427 (PFAF-28): sources found");
+    if (qF != null && orF != null && fmF != null && uiF != null)
+    {
+        var q = File.ReadAllText(qF).Replace("\r\n", "\n");
+        var o = File.ReadAllText(orF).Replace("\r\n", "\n");
+        var m = File.ReadAllText(fmF).Replace("\r\n", "\n");
+        var u = File.ReadAllText(uiF).Replace("\r\n", "\n");
+        var pump = q.IndexOf("public void Pump()", StringComparison.Ordinal);
+        var hand = q.IndexOf("SlotHandoff.Complete(() => next.Tcs.TrySetResult()", pump, StringComparison.Ordinal);
+        var rel = q.IndexOf("_releaseSlot();", pump, StringComparison.Ordinal);
+        Expect(pump > 0 && hand > pump && rel > hand && q.IndexOf("lock (_lock)", pump, StringComparison.Ordinal) < hand, "427 (PFAF-28): Pump hands the slot through the tested rule inside the lock");
+        var lockEnd = q.IndexOf("        }\n\n        for (; staleHandoffs > 0; staleHandoffs--)", pump, StringComparison.Ordinal);
+        Expect(lockEnd > hand && rel > lockEnd, "427 (PFAF-28): the stale slot is released after the queue lock is left (no semaphore call under the lock)");
+        Expect(q.Contains("_holders.Remove(next.Key);") && q.Contains("_holderPairs.Remove(next.Key);") && q.Contains("() => staleHandoffs++"), "427 (PFAF-28): a lost hand-over drops the holder entry and counts one slot to give back");
+        Expect(q.Contains("public bool TryForgetHolder(string? key, long sequence)") && q.Contains("if (!SlotHandoff.ForgetIfHolder(_holderSeq, key, sequence)) return false;") && q.Contains("_holderSeq[next.Key] = next.Sequence;"), "428 (LOW-1): the queue forgets a holder only when this waiter holds it, and records the sequence");
+        Expect(o.Contains("_priorityQueue.SetSlotReleaser(() => ReleaseDownloadSlot());") && o.Contains("if (_priorityQueue.TryForgetHolder(ticket.Key, ticket.Sequence)) ReleaseDownloadSlot();") && o.Contains("public void ReleaseDownloadSlotIfHeld(in SlotTicket ticket)") && !o.Contains("TryForgetHolder(key)"), "428 (LOW-1): the orchestrator releases a cancelled wait only when this waiter is the holder, and the semaphore release is keyless");
+        var oce = 0; var at = 0;
+        while ((at = m.IndexOf("_orchestrator.ReleaseDownloadSlotIfHeld(slot);", at, StringComparison.Ordinal)) >= 0) { oce++; at++; }
+        Expect(oce == 2 && !m.Contains("ReleaseDownloadSlotIfHeld(directDownload.Hash)"), "428 (LOW-1): both direct-download waits release only this waiter's ticket, never by hash alone");
+        var c1 = m.IndexOf("catch (OperationCanceledException)\n                    {\n                        Logger.LogDebug(\"{hash}: Detected cancellation of file queued for direct download", StringComparison.Ordinal);
+        Expect(c1 > 0 && m.IndexOf("ReleaseDownloadSlotIfHeld(slot);", c1, StringComparison.Ordinal) < m.IndexOf("RemoveDownload(directDownload);", c1, StringComparison.Ordinal)
+            && m.Contains("var slot = _orchestrator.WaitForDownloadSlot(directDownload.Hash, batchTier, transferToken, batchInfo.Pair);")
+            && m.Contains("var slot = _orchestrator.WaitForDownloadSlot(directDownload.Hash, batchTier, token, batchInfo.Pair);"), "428 (LOW-1): the ticket is taken before the wait, and the identity release comes before the row is removed");
+
+        // 3: a disposed manager ends its batches; ghost rows are dropped
+        var led = new MareSynchronos.WebAPI.Files.BatchLedger<string>();
+        led.Begin("a"); led.Begin("b"); led.Begin("c");
+        Expect(led.End("b") && !led.End("b") && led.Count == 2, "427 (PFAF-28): an ended batch leaves the ledger once");
+        var drained = led.Drain();
+        Expect(drained.Count == 2 && drained.Contains("a") && drained.Contains("c") && led.Count == 0 && led.Drain().Count == 0, "427 (PFAF-28): Drain returns every open batch once");
+        var dispose = m.IndexOf("protected override void Dispose(bool disposing)", StringComparison.Ordinal);
+        var clear = m.IndexOf("ClearDownload();", dispose, StringComparison.Ordinal);
+        var drainAt = m.IndexOf("foreach (var open in _openBatches.Drain())", dispose, StringComparison.Ordinal);
+        Expect(drainAt > dispose && drainAt < clear && m.IndexOf("new DownloadFinishedMessage(open)", drainAt, StringComparison.Ordinal) > drainAt, "427 (PFAF-28): Dispose publishes the finished message for every open batch");
+        Expect(m.Contains("_openBatches.Begin(batchInfo);\n        Mediator.Publish(new DownloadStartedMessage(batchInfo, _downloadStatus));") && m.Contains("_openBatches.End(batchInfo);\n            SafePublish(() => Mediator.Publish(new DownloadFinishedMessage(batchInfo))"), "427 (PFAF-28): a batch is opened with its start message and closed with its finished message");
+        Expect(m.Contains("var who = DownloadRowRules.LogWho(batchInfo.Pair?.UserData.AliasOrUID, batchInfo.DisplayType);")
+            && m.Contains("if (DownloadRowRules.LogEndAtInfo(n))")
+            && m.Contains("Logger.LogInformation(\"Download batch finished for {pair}: {count} file(s) in {ms} ms\", who, n, ms);")
+            && m.Contains("Logger.LogDebug(\"Download batch finished for {pair}: {count} file(s) in {ms} ms\", who, n, ms);")
+            && !m.Contains("AliasOrUID ?? batchInfo.DisplayName"), "428 (LOW-2): download-end INF uses alias/UID or the batch type, never a character name, and empty batches are Debug");
+        Expect(m.Contains("Logger.LogInformation(\"Download batch of {pair} ended with the download manager\", DownloadRowRules.LogWho(open.Pair?.UserData.AliasOrUID, open.DisplayType));"), "428 (LOW-2): dispose INF uses LogWho, not DisplayName");
+        Expect(u.Contains("Mediator.Subscribe<DisconnectedMessage>(this, (_) =>\n        {\n            _currentDownloads.Clear();"), "427 (PFAF-28): a disconnect clears the overlay rows");
+        var prune = u.IndexOf("IsStaleRow(item.Key, item.Value)", StringComparison.Ordinal);
+        Expect(prune > 0 && u.IndexOf("if (_currentDownloads.TryRemove(item.Key, out _))", prune, StringComparison.Ordinal) > prune
+            && u.Contains("LogInformation(\"Transfer overlay: dropped a stuck download row for {who} (no progress for over {s} s, nothing queued for it)\",\n                        DownloadRowRules.LogWho(item.Key.Pair?.UserData.AliasOrUID, item.Key.DisplayType), (int)DownloadRowRules.StaleAfter.TotalSeconds);")
+            && u.Contains("DownloadRowRules.IsStale(Environment.TickCount64 - started"), "428 (LOW-2): stuck rows are dropped through the tested rule and the INF line uses alias/UID or type, not the character name");
+        Expect(u.Contains("DownloadRowRules.WaitingSummary(waiting, names ?? [])") && u.Contains("ImGui.SetTooltip(\"Waiting: \" + string.Join(\", \", waitingNames))") && u.Contains("waitingNames.Add(BatchName(item.Key));"), "427 (PFAF-28): the waiting batch names are shown");
+    }
+    var ageOk = (long)MareSynchronos.WebAPI.Files.DownloadRowRules.StaleAfter.TotalMilliseconds;
+    bool St(long age = 200_000, bool active = false, long bytes = 0, int files = 0, bool beyond = false, bool pair = true, int qw = 0, int qr = 0)
+        => MareSynchronos.WebAPI.Files.DownloadRowRules.IsStale(age, active, bytes, files, beyond, pair, qw, qr);
+    Expect(ageOk == 120_000, "427 (PFAF-28): rows are looked at after 120 s");
+    Expect(St() && St(files: 2) && St(files: 2, pair: false, qw: 4), "427 (PFAF-28): an empty row, or a row nothing is queued for, is stale");
+    Expect(!St(age: ageOk - 1) && St(age: ageOk), "427 (PFAF-28): the age boundary is 120 s");
+    Expect(!St(active: true) && !St(bytes: 1), "427 (PFAF-28): a running or moving transfer is never stale");
+    Expect(!St(files: 2, beyond: true), "427 (PFAF-28): files waiting on the server queue keep the row");
+    Expect(!St(files: 2, qw: 1) && !St(files: 2, qr: 1) && St(files: 2), "427 (PFAF-28): a row the slot queue still holds is kept");
+    Expect(!St(files: 0, active: true), "427 (PFAF-28): the empty-row shortcut still needs no running work");
+    Expect(MareSynchronos.WebAPI.Files.DownloadRowRules.WaitingSummary(2, new string[0]) == "+2 waiting"
+        && MareSynchronos.WebAPI.Files.DownloadRowRules.WaitingSummary(2, new[] { "Anna", "Bo" }) == "+2 waiting (Anna, Bo)"
+        && MareSynchronos.WebAPI.Files.DownloadRowRules.WaitingSummary(5, new[] { "A", "B", "C", "D", "E" }) == "+5 waiting (A, B, C +2 more)"
+        && MareSynchronos.WebAPI.Files.DownloadRowRules.WaitingSummary(1, new[] { "Averyveryverylongcharname" }) == "+1 waiting (Averyveryverylon)", "427 (PFAF-28): the summary names the waiting batches");
+}
+
+// 1.15.6.428 (audit 115672 LOW-1 / LOW-2 / I-4)
+{
+    // LOW-1: two downloads share a hash; cancelling the first waiter must not release the second's slot
+    var holders = new Dictionary<string, long>(StringComparer.Ordinal) { ["same-hash"] = 2 };
+    Expect(!MareSynchronos.WebAPI.Files.SlotHandoff.ForgetIfHolder(holders, "same-hash", 1) && holders["same-hash"] == 2,
+        "428 (LOW-1): a cancelled waiter does not release another download of the same hash");
+    Expect(MareSynchronos.WebAPI.Files.SlotHandoff.ForgetIfHolder(holders, "same-hash", 2) && holders["same-hash"] == 2,
+        "428 (LOW-1): the waiter that holds the slot is recognized (the map is not mutated by the predicate)");
+    Expect(!MareSynchronos.WebAPI.Files.SlotHandoff.ForgetIfHolder(holders, "other", 2), "428 (LOW-1): a missing key is not a holder");
+    holders[""] = 2;
+    Expect(!MareSynchronos.WebAPI.Files.SlotHandoff.ForgetIfHolder(holders, "", 2) && !MareSynchronos.WebAPI.Files.SlotHandoff.ForgetIfHolder(holders, null, 2),
+        "428 (LOW-1): an empty or null key is never a holder, even if present in the map");
+    Expect(!MareSynchronos.WebAPI.Files.SlotHandoff.IsThisHolder(null, 1) && !MareSynchronos.WebAPI.Files.SlotHandoff.IsThisHolder(2, 1)
+        && MareSynchronos.WebAPI.Files.SlotHandoff.IsThisHolder(1, 1), "428 (LOW-1): only this waiter's sequence is the holder");
+
+    // LOW-2: INF names
+    var L = MareSynchronos.WebAPI.Files.DownloadRowRules.LogWho;
+    Expect(L("alias", "Character") == "alias" && L("UID123", "Stage") == "UID123" && L(null, "Character") == "Character"
+        && L("", "Stage") == "Stage" && L("  ", "") == "batch" && L(null, null) == "batch",
+        "428 (LOW-2): INF logs use alias or UID, or the batch type, never a blank or a missing name");
+    Expect(!MareSynchronos.WebAPI.Files.DownloadRowRules.LogEndAtInfo(0) && MareSynchronos.WebAPI.Files.DownloadRowRules.LogEndAtInfo(1)
+        && MareSynchronos.WebAPI.Files.DownloadRowRules.LogEndAtInfo(40), "428 (LOW-2): empty batches are not logged at Information");
+
+    var msgF = FindSource("PlayerSync", "Services", "Mediator", "Messages.cs");
+    Expect(msgF != null, "428 (I-4): Messages.cs found");
+    if (msgF != null)
+    {
+        var msg = File.ReadAllText(msgF).Replace("\r\n", "\n");
+        Expect(msg.Contains("public long BatchId { get; } = Interlocked.Increment(ref NextBatchId);")
+            && msg.Contains("private static long NextBatchId;"), "428 (I-4): each download batch has a unique id so two batches for the same pair do not collide in the ledger");
+    }
+}
+
+
+
+// 1.15.6.434 (kept in 435): Finalizing UI, finalize concurrency, virtual mip offsets, verified-OK memo.
+{
+    Expect(DownloadFinalizeRules.Concurrency(true, 16) == 1, "434: Wine/Mac finalize concurrency stays at 1");
+    Expect(DownloadFinalizeRules.Concurrency(false, 2) == 3 && DownloadFinalizeRules.Concurrency(false, 4) == 3,
+        "434: PCs with 4 or fewer cores stay at 3 finalize slots");
+    Expect(DownloadFinalizeRules.Concurrency(false, 8) == 6 && DownloadFinalizeRules.Concurrency(false, 10) == 8
+        && DownloadFinalizeRules.Concurrency(false, 32) == 16,
+        "434: PCs use cores-2, clamped to 6..16");
+    Expect(DownloadFinalizeRules.ShowFinalizing(downloading: 1, decompressing: 2, finalized: 0, totalFiles: 3, transferredBytes: 100, totalBytes: 100) == false,
+        "434: still-downloading rows do not say Finalizing");
+    Expect(DownloadFinalizeRules.ShowFinalizing(0, 2, 1, 3, 100, 100)
+        && DownloadFinalizeRules.Label(true, 1, 3, "1/3 (100/100)") == "Finalizing 1/3",
+        "434: after bytes are in, unpacking rows say Finalizing k/n");
+    Expect(DownloadFinalizeRules.Label(false, 1, 3, "1/3 (100/100)") == "1/3 (100/100)",
+        "434: in-progress downloads still show the byte text");
+
+    byte[] VirtualHeader(ushort w, ushort h, uint format, int mips, bool virtualOffsets)
+    {
+        var b = new byte[80];
+        BitConverter.TryWriteBytes(b.AsSpan(0), 0x800000u);
+        BitConverter.TryWriteBytes(b.AsSpan(4), format);
+        BitConverter.TryWriteBytes(b.AsSpan(8), w);
+        BitConverter.TryWriteBytes(b.AsSpan(10), h);
+        BitConverter.TryWriteBytes(b.AsSpan(12), (ushort)1);
+        b[14] = (byte)mips; b[15] = 1;
+        long packed = 80, virtualOff = 80;
+        for (var i = 0; i < mips; i++)
+        {
+            var mw = Math.Max(1, w >> i);
+            var mh = Math.Max(1, h >> i);
+            var off = virtualOffsets ? virtualOff : packed;
+            BitConverter.TryWriteBytes(b.AsSpan(28 + i * 4), (uint)off);
+            packed += TexMipTrimmer.MipSize(format, mw, mh);
+            virtualOff += (long)mw * mh * 4;
+        }
+        return b;
+    }
+    const uint bc7 = 0x6432u;
+    var virt = VirtualHeader(1024, 1024, bc7, 3, virtualOffsets: true);
+    long packedLen = 80 + TexMipTrimmer.MipSize(bc7, 1024, 1024) + TexMipTrimmer.MipSize(bc7, 512, 512) + TexMipTrimmer.MipSize(bc7, 256, 256);
+    Expect(!CacheTruncationCheck.LooksTruncatedTexHeader(virt, packedLen),
+        "434: a packed BC7 file with virtual uncompressed mip offsets is not flagged");
+    Expect(CacheTruncationCheck.LooksTruncatedTexHeader(virt, packedLen - 1),
+        "434: the same layout cut one byte short of the packed size is still flagged");
+    var packedHdr = VirtualHeader(1024, 1024, bc7, 3, virtualOffsets: false);
+    Expect(!CacheTruncationCheck.LooksTruncatedTexHeader(packedHdr, packedLen)
+        && CacheTruncationCheck.LooksTruncatedTexHeader(packedHdr, packedLen - 1),
+        "434: tightly packed offsets still use the packed-size check (412 behaviour kept)");
+
+    var memoDir = Path.Combine(Path.GetTempPath(), "hp-okmemo-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(memoDir);
+    var texPath = Path.Combine(memoDir, "ok.tex");
+    var complete = new byte[144];
+    var tiny = VirtualHeader(4, 16, 0x3431u, 1, virtualOffsets: false);
+    Array.Copy(tiny, complete, 80);
+    File.WriteAllBytes(texPath, complete);
+    CacheTruncationCheck.InitializeMemo(memoDir);
+    Expect(!CacheTruncationCheck.LooksTruncatedMemoized(texPath), "434: a complete packed texture is remembered as OK");
+    CacheTruncationCheck.FlushMemo();
+    var memoFile = Path.Combine(memoDir, CacheTruncationCheck.MemoFileName);
+    Expect(File.Exists(memoFile) && File.ReadAllText(memoFile).Contains(texPath, StringComparison.OrdinalIgnoreCase),
+        "434: the verified-OK memo is written next to config, keyed for reload");
+
+    var uiF = FindSource("PlayerSync", "UI", "DownloadUi.cs");
+    var dlF = FindSource("PlayerSync", "WebAPI", "Files", "FileDownloadManager.cs");
+    Expect(uiF != null && dlF != null, "434: UI and download sources found");
+    if (uiF != null && dlF != null)
+    {
+        var ui = File.ReadAllText(uiF).Replace("\r\n", "\n");
+        var dl = File.ReadAllText(dlF).Replace("\r\n", "\n");
+        Expect(ui.Contains("DownloadFinalizeRules.ShowFinalizing")
+            && ui.Contains("DownloadFinalizeRules.Label")
+            && dl.Contains("DownloadFinalizeRules.Concurrency(LowPriorityFile.IsWine, Environment.ProcessorCount)")
+            && dl.Contains("statusCallback.Invoke(DownloadStatus.Finalized)"),
+            "434: bars use Finalizing; the finalize gate uses the scaled concurrency; a finished file is marked Finalized");
+    }
+}
+
+// 1.15.6.435: the height-pause whitelist override is removed; height auto-pause is the normal two-way server pause.
+{
+    Expect(FindSource("PlayerSync", "PlayerData", "Services", "HeightPauseWhitelistService.cs") == null
+        && FindSource("PlayerSync", "PlayerData", "Data", "HeightPauseWhitelistRule.cs") == null
+        && FindSource("PlayerSync", "PlayerData", "Data", "HeightPauseWhitelistGate.cs") == null
+        && FindSource("PlayerSync", "PlayerData", "Data", "HeightPausePathStore.cs") == null,
+        "435: override types are removed");
+
+    var apiF = FindSource("PlayerSync", "WebAPI", "SignalR", "ApiController.cs");
+    var perfSvcF = FindSource("PlayerSync", "PlayerData", "Services", "PlayerPerformanceService.cs");
+    var pairF = FindSource("PlayerSync", "PlayerData", "Pairs", "Pair.cs");
+    var mgrF = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationManager.cs");
+    var hF = FindSource("PlayerSync", "PlayerData", "Pairs", "DataApplication", "PairDataApplicationHandler.cs");
+    var uiF = FindSource("PlayerSync", "UI", "SettingsUi.Performance.cs");
+    var cfgF = FindSource("PlayerSync", "Services", "VierAIConfig.cs");
+    var plugF = FindSource("PlayerSync", "Plugin.cs");
+    Expect(apiF != null && perfSvcF != null && pairF != null && mgrF != null && hF != null && uiF != null && cfgF != null && plugF != null,
+        "435: sources found");
+    if (apiF != null && perfSvcF != null && pairF != null && mgrF != null && hF != null && uiF != null && cfgF != null && plugF != null)
+    {
+        var api = File.ReadAllText(apiF).Replace("\r\n", "\n");
+        var perf = File.ReadAllText(perfSvcF).Replace("\r\n", "\n");
+        var pair = File.ReadAllText(pairF).Replace("\r\n", "\n");
+        var mgr = File.ReadAllText(mgrF).Replace("\r\n", "\n");
+        var h = File.ReadAllText(hF).Replace("\r\n", "\n");
+        var ui = File.ReadAllText(uiF).Replace("\r\n", "\n");
+        var cfg = File.ReadAllText(cfgF).Replace("\r\n", "\n");
+        var plug = File.ReadAllText(plugF).Replace("\r\n", "\n");
+
+        var pauseAsync = api.IndexOf("public async Task PauseAsync(PauseMessage request", StringComparison.Ordinal);
+        var nextMethod = api.IndexOf("public async Task UnPauseAsync", pauseAsync < 0 ? 0 : pauseAsync, StringComparison.Ordinal);
+        var body = pauseAsync >= 0 && nextMethod > pauseAsync ? api[pauseAsync..nextMethod] : "";
+        var setPaused = body.IndexOf("perm.SetPaused(paused: true);", StringComparison.Ordinal);
+        var setPerms = body.IndexOf("await UserSetPairPermissions(new UserPermissionsDto(userData, perm)).ConfigureAwait(false);", StringComparison.Ordinal);
+        var permBody = setPaused >= 0 && setPerms > setPaused
+            ? body[..(setPerms + "await UserSetPairPermissions(new UserPermissionsDto(userData, perm)).ConfigureAwait(false);".Length)]
+            : "";
+        Expect(pauseAsync > 0 && nextMethod > pauseAsync
+            && setPaused >= 0 && setPerms > setPaused
+            && permBody.Contains("perm.SetPaused(paused: true);")
+            && permBody.Contains("await UserSetPairPermissions(new UserPermissionsDto(userData, perm)).ConfigureAwait(false);")
+            && !permBody.Contains("ThresholdHeight")
+            && !permBody.Contains("ShouldSetServerPause")
+            && !permBody.Contains("is local only"),
+            "435: PauseAsync always sends a two-way server pause (SetPaused + UserSetPairPermissions), including for height");
+
+        Expect(perf.Contains("_mediator.Publish(new PauseMessage(pair.UserData, PauseReason.ThresholdHeight, pauseDuration));")
+            && !perf.Contains("SkipHeightPause")
+            && !perf.Contains("HeightPauseAllowWhitelistedSound")
+            && !perf.Contains("HeightPauseWhitelist"),
+            "435: CheckForRspHeight publishes a height PauseMessage with no whitelist skip");
+
+        Expect(pair.Contains("public bool IsPaused => UserPair.OwnPermissions.IsPaused();")
+            && !pair.Contains("IsLocalHeightPaused")
+            && !pair.Contains("PSyncHasHeightPauseExemptSound"),
+            "435: IsPaused is only the server permission pause");
+
+        Expect(!mgr.Contains("NoteIncoming") && !mgr.Contains("ShouldHoldApplyForHeightPause") && !mgr.Contains("HeightPauseWhitelistService"),
+            "435: incoming data is not noted or held for a height-pause override");
+
+        Expect(h.Contains("private void PSyncNoteIncomingSounds(CharacterData? data)")
+            && !h.Contains("HeightPausePathsNotedMessage")
+            && !h.Contains("HeightPauseSoundChangedMessage")
+            && h.Contains("PSyncHasWhitelistedSound"),
+            "435: sound noting remains for download priority and Noises, not for a height override");
+
+        Expect(!ui.Contains("Allow players playing a whitelisted sound past the height limit")
+            && !ui.Contains("HeightPauseAllowWhitelistedSound")
+            && ui.Contains("private void DrawPerformanceHeightPausing()"),
+            "435: the override toggle is gone; Auto Height Pausing UI remains");
+
+        Expect(!cfg.Contains("public bool HeightPauseAllowWhitelistedSound")
+            && cfg.Contains("Try(\"HeightPauseAllowWhitelistedSound\", _ => { });"),
+            "435: the leftover config key is ignored so older config files still load");
+
+        Expect(!plug.Contains("HeightPauseWhitelistService") && !plug.Contains("HeightPausePathStore") && !plug.Contains("HeightPauseWhitelistGate")
+            && plug.Contains("CacheTruncationCheck.InitializeMemo"),
+            "435: the override service is not registered; the texture memo still loads");
+    }
+}
+
+
+// 1.15.6.436: the Noises lists show only custom sounds that were played (a modded file on disk), in the main window too.
+{
+    // A default game sound resolves to a game path, not a file on disk: raw or redirected, it is not listed.
+    Expect(!SoundListingRules.CountsAsPlayedSound(true, false, "sound/foot/foot_stone/foot_stone_walk_a.scd"), "436: a raw vanilla footstep is not listed");
+    Expect(!SoundListingRules.CountsAsPlayedSound(false, false, "sound/foot/foot_stone/foot_stone_walk_a.scd"), "436: a footstep resolved to its game path is not listed");
+    Expect(!SoundListingRules.CountsAsPlayedSound(false, false, "sound/battle/sword/slash_a.scd"), "436: a vanilla battle sound is not listed");
+    Expect(!SoundListingRules.CountsAsPlayedSound(false, false, "sound/vfx/some_other.scd"), "436: a swap to another game file is not listed");
+    // A load that only has a game path / nothing, or the mute target, is not a played custom sound.
+    Expect(!SoundListingRules.CountsAsPlayedSound(false, false, ""), "436: an empty file path is not listed");
+    Expect(!SoundListingRules.CountsAsPlayedSound(false, false, null), "436: a missing file path is not listed");
+    Expect(!SoundListingRules.CountsAsPlayedSound(false, true, "C:\\mods\\x\\song.scd"), "436: the mute target is never listed");
+    Expect(!SoundListingRules.CountsAsPlayedSound(true, false, "C:\\mods\\x\\song.scd"), "436: a raw load is never listed");
+    // A real modded file on disk is listed (a drive, a UNC path and a unix path).
+    Expect(SoundListingRules.CountsAsPlayedSound(false, false, "C:\\mods\\x\\song.scd"), "436: a modded file on a drive is listed");
+    Expect(SoundListingRules.CountsAsPlayedSound(false, false, "\\\\server\\cache\\song.scd"), "436: a modded file on a UNC path is listed");
+    Expect(SoundListingRules.CountsAsPlayedSound(false, false, "/mnt/cache/song.scd"), "436: a modded file on a unix path is listed");
+    Expect(SoundListingRules.IsDiskPath("C:\\a.scd") && !SoundListingRules.IsDiskPath("ab") && !SoundListingRules.IsDiskPath("vfx/a.scd"), "436: IsDiskPath edges");
+
+    // A muted pair's request redirected to the mute target: their own sounds count, default game sounds do not.
+    Expect(SoundListingRules.CountsAsMutedPlay(true, "sound/foot/foot_stone/foot_stone_walk_a.scd"), "436: a muted pair's own synced sound counts even under a default prefix");
+    Expect(!SoundListingRules.CountsAsMutedPlay(false, "sound/foot/foot_stone/foot_stone_walk_a.scd"), "436: a muted pair's footstep is not a muted play");
+    Expect(!SoundListingRules.CountsAsMutedPlay(false, "SOUND\\BATTLE\\x.scd"), "436: the default-prefix check ignores case and slashes");
+    Expect(SoundListingRules.CountsAsMutedPlay(false, "vfx/dj/track.scd"), "436: a muted pair's referenced vfx sound still counts");
+
+    // The main window hides game-channel-muted rows the same way the standalone window does.
+    Expect(!SoundListingRules.MainWindowListed(true, true, false, true), "436: a playing row on muted game channels is hidden in the main window");
+    Expect(!SoundListingRules.MainWindowListed(false, true, true, true), "436: a muted row on muted game channels is hidden in the main window");
+    Expect(SoundListingRules.MainWindowListed(true, false, false, true), "436: a playing row is listed");
+    Expect(SoundListingRules.MainWindowListed(false, false, true, true), "436: a player you muted after they made noise stays listed");
+    Expect(!SoundListingRules.MainWindowListed(false, false, true, false), "436: a muted player who never made noise is not listed");
+    Expect(!SoundListingRules.MainWindowListed(false, false, false, true), "436: a faded, unmuted row is not listed");
+    Expect(!SoundListingRules.MainWindowListed(false, false, false, false), "436: a pair with only sound files and no play is not listed");
+
+    // Wiring: the load handler uses the rule after observing for muting; the main-window list uses the same rule.
+    var phF = FindSource("PlayerSync", "PlayerData", "Handlers", "PairHandler.cs");
+    var saF = FindSource("PlayerSync", "Services", "SoundActivity.cs");
+    var fsF = FindSource("PlayerSync", "Services", "PSyncForeignSounds.cs");
+    Expect(phF != null && saF != null && fsF != null, "436: sources found");
+    if (phF != null && saF != null && fsF != null)
+    {
+        var ph = File.ReadAllText(phF).Replace("\r\n", "\n");
+        var sa = File.ReadAllText(saF).Replace("\r\n", "\n");
+        var fs = File.ReadAllText(fsF).Replace("\r\n", "\n");
+        var observe = ph.IndexOf("Pair.PSyncObserveForeignSound(resourceLoad.GamePath);", StringComparison.Ordinal);
+        var gate = ph.IndexOf("SoundListingRules.CountsAsPlayedSound(resourceLoad.Raw, false, ScdInfo.NormalizePath(", StringComparison.Ordinal);
+        var apply = ph.IndexOf("ApplySoundLoad(gamePath, filePath, loadedAt, info.Value)", StringComparison.Ordinal);
+        Expect(observe > 0 && gate > observe && apply > gate, "436: the played-sound gate runs after the mute observation and before any listing");
+        Expect(!ph.Contains("ClassifyGameFileAsync") && !ph.Contains("TryGetGameInfo"), "436: game-file sounds are no longer listed");
+        Expect(ph.Contains("SoundListingRules.CountsAsMutedPlay(knownOwn, resourceLoad.GamePath)"), "436: a muted player's footsteps are not recorded as a muted play");
+        Expect(sa.Contains("SoundListingRules.MainWindowListed(IsListed(pair, now), SoundChannelLog.HiddenByGameMute(pair.UserData.UID, now),")
+            && !sa.Contains("if (SoundChannelLog.HiddenByGameMute(pair.UserData.UID, now)) return true;"),
+            "436: the main window uses the shared rule and no longer shows hidden rows");
+        // 437 (audit 115681 INFO-1): args 3 and 4 are pinned too (own mute flag; heard-before flag), in order, on the same call.
+        Expect(sa.Contains("SoundListingRules.MainWindowListed(IsListed(pair, now), SoundChannelLog.HiddenByGameMute(pair.UserData.UID, now),\n            pair.UserPair?.OwnPermissions.IsDisableSounds() ?? false, pair.SoundStateSince != null || pair.SoundMutedPlayAt != null);")
+            && !sa.Contains("pair.UserPair?.OwnPermissions.IsDisableSounds() ?? true")
+            && !sa.Contains("pair.SoundStateSince != null && pair.SoundMutedPlayAt != null"),
+            "437: IsListedInMainWindow passes the mute flag as arg 3 and (state seen OR muted play seen) as arg 4");
+        Expect(fs.Contains("SoundListingRules.IsDiskPath(ScdInfo.NormalizePath(filePath))"), "436: IsDiskPath shares the rule");
+        Expect(!ph.Contains("Pair.PSyncObserveForeignSound(resourceLoad.GamePath);\n            if (!PSyncForeignSounds.IsDiskPath"), "436: the observation still happens for muting");
+    }
+}
+
+
+// 1.15.6.437: finalize cache writes leave the gate and the single disk thread; unpacked bytes waiting for a write are capped.
+{
+    // Rules per platform (1.15.6.440: PC workers raised to 6, clamped 6..8; Wine/Mac stays 1).
+    Expect(DownloadFinalizeRules.WriteWorkers(false) == 6, "440: a PC finalizes cache writes on 6 write workers");
+    Expect(DownloadFinalizeRules.WriteWorkers(true) == 1, "437: Wine/Mac keeps a single cache writer");
+    Expect(DownloadFinalizeRules.ReleaseGateBeforeWrite(false) && !DownloadFinalizeRules.ReleaseGateBeforeWrite(true),
+        "437: a PC releases the gate before the write; Wine/Mac holds it through the paced write");
+    Expect(DownloadFinalizeRules.MaxPendingWriteBytes >= 256L * 1024 * 1024 && DownloadFinalizeRules.MaxPendingWriteBytes <= 512L * 1024 * 1024,
+        "437: the pending-write cap is between 256 and 512 MB");
+
+    bool Done(Task t, int ms = 2000) => t.Wait(ms);
+    bool NotDone(Task t, int ms = 150) => !t.Wait(ms);
+
+    // 1. The gate is released before the write (PC), so another file can unpack while a write is still running; Wine/Mac holds it.
+    {
+        var gate = new TieredGate(1);
+        var budget = new ByteBudget(1000);
+        var writeStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writeRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unpacks = 0;
+        var run = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, true, () => Task.CompletedTask,
+            () => { Interlocked.Increment(ref unpacks); return new byte[10]; }, b => b.LongLength,
+            async b => { writeStarted.TrySetResult(true); await writeRelease.Task; return (b.LongLength, 1); },
+            estimatedBytes: 10);
+        Expect(Done(writeStarted.Task), "437: the write starts");
+        Expect(gate.CurrentCount == 1, "437: the gate is released while the write is still running (PC)");
+        var run2 = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, true, () => Task.CompletedTask,
+            () => { Interlocked.Increment(ref unpacks); return new byte[10]; }, b => b.LongLength,
+            b => Task.FromResult((b.LongLength, 2)),
+            estimatedBytes: 10);
+        Expect(Done(run2) && Volatile.Read(ref unpacks) == 2 && run2.Result is { } r2 && r2.Item2 == 2,
+            "437: a second file unpacks and finishes while the first file's write is still pending");
+        Expect(NotDone(run), "437: the first file is not done until its write finishes");
+        writeRelease.SetResult(true);
+        Expect(Done(run) && gate.CurrentCount == 1 && budget.InFlight == 0, "437: after the write the gate is free and the budget is empty");
+    }
+    {
+        var gate = new TieredGate(1);
+        var budget = new ByteBudget(1000);
+        var writeStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writeRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, false, () => Task.CompletedTask,
+            () => new byte[10], b => b.LongLength,
+            async b => { writeStarted.TrySetResult(true); await writeRelease.Task; return (b.LongLength, 1); },
+            estimatedBytes: 10);
+        Expect(Done(writeStarted.Task) && gate.CurrentCount == 0, "437: Wine/Mac keeps the gate during the write");
+        writeRelease.SetResult(true);
+        Expect(Done(run) && gate.CurrentCount == 1, "437: Wine/Mac frees the gate after the write");
+    }
+
+    // 2. The memory cap blocks once reached, resumes when a write finishes; one file bigger than the cap still goes through.
+    {
+        var gate = new TieredGate(8);
+        var budget = new ByteBudget(100);
+        var releases = new List<TaskCompletionSource<bool>>();
+        var unpacks = 0;
+        Task<(long, int)?> Start(int n, long size)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (releases) releases.Add(tcs);
+            return FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, true, () => Task.CompletedTask,
+                () => { Interlocked.Increment(ref unpacks); return new byte[size]; }, b => b.LongLength,
+                async b => { await tcs.Task; return (b.LongLength, n); },
+                estimatedBytes: size);
+        }
+        var a = Start(1, 50);
+        var b2 = Start(2, 50);   // 50 + 50 == cap: both fit and unpack
+        SpinWait.SpinUntil(() => Volatile.Read(ref unpacks) == 2, 2000);
+        Expect(Volatile.Read(ref unpacks) == 2 && budget.InFlight == 100, "437: two files unpack while within the cap");
+        var c = Start(3, 50);    // in flight 100 == cap: must wait before unpacking
+        Thread.Sleep(200);
+        Expect(Volatile.Read(ref unpacks) == 2 && !c.IsCompleted, "437: unpacking waits while the pending-write bytes are at the cap");
+        lock (releases) releases[0].SetResult(true);
+        Expect(Done(a) && SpinWait.SpinUntil(() => Volatile.Read(ref unpacks) == 3, 2000), "437: unpacking resumes when a write finishes and frees room");
+        lock (releases) { releases[1].SetResult(true); releases[2].SetResult(true); }
+        Expect(Done(b2) && Done(c) && budget.InFlight == 0, "437: everything drains to an empty budget");
+    }
+    {
+        var budget = new ByteBudget(10);
+        var gate = new TieredGate(2);
+        var rel = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var big = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, true, () => Task.CompletedTask,
+            () => new byte[500], b => b.LongLength, async b => { await rel.Task; return (b.LongLength, 1); },
+            estimatedBytes: 500);
+        SpinWait.SpinUntil(() => budget.InFlight == 500, 2000);
+        Expect(budget.InFlight == 500, "437: a file larger than the cap goes through when nothing else is pending");
+        var waiter = budget.ReserveAsync(5);
+        Expect(NotDone(waiter), "437: nothing else unpacks behind an over-cap file");
+        rel.SetResult(true);
+        Expect(Done(big) && Done(waiter) && budget.InFlight == 5, "437: the over-cap file's write releases the waiters");
+        budget.Release(waiter.Result);
+        Expect(budget.InFlight == 0, "437: releasing waiter reservation empties budget");
+    }
+
+    // 3. Failure paths: a hash failure, a blocked file or a write failure frees the gate and the budget.
+    {
+        var gate = new TieredGate(1);
+        var budget = new ByteBudget(1000);
+        var t1 = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, true, () => Task.CompletedTask,
+            () => throw new InvalidDataException("hash"), b => b.LongLength, b => Task.FromResult((1L, 1)));
+        Expect(Done(Task.WhenAny(t1)) && t1.IsFaulted && gate.CurrentCount == 1 && budget.InFlight == 0, "437: an unpack failure frees the gate and counts no bytes");
+        var wrote = false;
+        var t2 = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, true, () => Task.CompletedTask,
+            () => null, b => b.LongLength, b => { wrote = true; return Task.FromResult((1L, 1)); });
+        Expect(Done(t2) && t2.Result == null && !wrote && gate.CurrentCount == 1 && budget.InFlight == 0, "437: a blocked file is not written and frees the gate");
+        var t3 = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, true, () => Task.CompletedTask,
+            () => new byte[50], b => b.LongLength, b => throw new IOException("disk full"));
+        Expect(Done(Task.WhenAny(t3)) && t3.IsFaulted && gate.CurrentCount == 1 && budget.InFlight == 0, "437: a write failure frees the gate and the budget, and the file is not reported done");
+        var t4 = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, false, () => throw new IOException("read"),
+            () => new byte[1], b => b.LongLength, b => Task.FromResult((1L, 1)));
+        Expect(Done(Task.WhenAny(t4)) && t4.IsFaulted && gate.CurrentCount == 1, "437: a read failure frees the gate");
+    }
+
+    // 4. Done fires only after the write: the result (and so the DB save and the Finalized status) comes after the write ends.
+    {
+        var gate = new TieredGate(2);
+        var budget = new ByteBudget(1000);
+        var log = new List<string>();
+        var rel = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = FinalizePipeline.RunAsync<byte[], (long, int)>(gate, budget, true, () => Task.CompletedTask,
+            () => { lock (log) log.Add("unpack"); return new byte[5]; }, b => b.LongLength,
+            async b => { await rel.Task; lock (log) log.Add("write-end"); return (b.LongLength, 1); });
+        var persisted = run.ContinueWith(_ => { lock (log) log.Add("persist"); }, TaskScheduler.Default);
+        Thread.Sleep(150);
+        lock (log) Expect(string.Join(",", log) == "unpack", "437: no persist and no done before the write finishes");
+        rel.SetResult(true);
+        Expect(Done(persisted), "437: the persist continuation runs after the write");
+        lock (log) Expect(string.Join(",", log) == "unpack,write-end,persist", "437: order is unpack, write end, then persist");
+    }
+
+    // 5. The write pool: N workers run N writes at once and no more; failures do not kill a worker; Dispose drains the queue.
+    {
+        using var pool = new FinalizeWritePool(3, "psync-test");
+        var running = 0; var peak = 0;
+        var gate3 = new CountdownEvent(3);
+        var open = new ManualResetEventSlim(false);
+        var tasks = new List<Task<int>>();
+        for (var i = 0; i < 6; i++)
+        {
+            tasks.Add(pool.RunAsync(() =>
+            {
+                var now = Interlocked.Increment(ref running);
+                int p; while (now > (p = Volatile.Read(ref peak)) && Interlocked.CompareExchange(ref peak, now, p) != p) { }
+                if (gate3.CurrentCount > 0) gate3.Signal();
+                open.Wait(2000);
+                Interlocked.Decrement(ref running);
+                return 1;
+            }));
+        }
+        Expect(gate3.Wait(2000), "437: three writes run at the same time on a 3-worker pool");
+        Thread.Sleep(150);
+        Expect(Volatile.Read(ref peak) == 3 && pool.Workers == 3, "437: a 3-worker pool never runs more than 3 writes at once");
+        open.Set();
+        Expect(Task.WaitAll(tasks.ToArray(), 3000), "437: the queued writes all finish");
+        var bad = pool.RunAsync<int>(() => throw new IOException("x"));
+        Expect(Done(Task.WhenAny(bad)) && bad.IsFaulted, "437: a failed write faults only its own task");
+        Expect(Done(pool.RunAsync(() => 7)) , "437: the pool keeps working after a failed write");
+    }
+    {
+        var pool = new FinalizeWritePool(1, "psync-test-drain");
+        var started = new ManualResetEventSlim(false); var go = new ManualResetEventSlim(false);
+        var done = 0;
+        var first = pool.RunAsync(() => { started.Set(); go.Wait(2000); Interlocked.Increment(ref done); return 1; });
+        started.Wait(2000);
+        var second = pool.RunAsync(() => { Interlocked.Increment(ref done); return 2; });
+        var disposer = Task.Run(() => pool.Dispose());
+        Thread.Sleep(100);
+        go.Set();
+        Expect(Done(disposer, 4000) && first.IsCompletedSuccessfully && second.IsCompletedSuccessfully && Volatile.Read(ref done) == 2,
+            "437: Dispose lets the queued writes finish before it returns");
+        var late = pool.RunAsync(() => 1);
+        Expect(Done(Task.WhenAny(late)) && late.IsFaulted, "437: a write queued after Dispose is refused, not lost");
+        var hookStart = 0; var hookEnd = 0;
+        var hooked = new FinalizeWritePool(2, "psync-test-hook", () => Interlocked.Increment(ref hookStart), () => Interlocked.Increment(ref hookEnd));
+        SpinWait.SpinUntil(() => Volatile.Read(ref hookStart) == 2, 2000);
+        hooked.Dispose();
+        Expect(Volatile.Read(ref hookStart) == 2 && Volatile.Read(ref hookEnd) == 2, "437: each worker runs the thread start and end hooks once");
+    }
+
+    // Wiring.
+    var fdmF = FindSource("PlayerSync", "WebAPI", "Files", "FileDownloadManager.cs");
+    var fcF = FindSource("PlayerSync", "FileCache", "FileCompactor.cs");
+    var bdwF = FindSource("PlayerSync", "FileCache", "BackgroundDiskWorker.cs");
+    Expect(fdmF != null && fcF != null && bdwF != null, "437: sources found");
+    if (fdmF != null && fcF != null && bdwF != null)
+    {
+        var fdm = File.ReadAllText(fdmF).Replace("\r\n", "\n");
+        var fc = File.ReadAllText(fcF).Replace("\r\n", "\n");
+        var bdw = File.ReadAllText(bdwF).Replace("\r\n", "\n");
+        var bodyStart = fdm.IndexOf("DecompressVerifyAndWriteAsync(DownloadFileTransfer", StringComparison.Ordinal);
+        var body = bodyStart > 0 ? fdm[bodyStart..] : string.Empty;
+        Expect(fdm.Contains("private static readonly ByteBudget s_writeBudget = new(DownloadFinalizeRules.MaxPendingWriteBytes);")
+            && body.Contains("FinalizePipeline.RunAsync<byte[], (long Size, DateTime LastWriteUtc)>(")
+            && body.Contains("s_finalizeGate, s_writeBudget, DownloadFinalizeRules.ReleaseGateBeforeWrite(LowPriorityFile.IsWine),"),
+            "437: the finalize step runs through the pipeline with the gate, the budget and the platform rule");
+        Expect(!body.Contains("await s_finalizeGate.WaitAsync()") && !body.Contains("s_finalizeGate.Release();"),
+            "437: the finalize step no longer takes or frees the gate by hand (the pipeline does, before the write on PC)");
+        var persist = fdm.IndexOf("await PersistFileToStorageAsync(directDownload.Hash, finalFilename, stored.Value.Size", StringComparison.Ordinal);
+        var finalized = fdm.IndexOf("statusCallback.Invoke(DownloadStatus.Finalized);", persist > 0 ? persist : 0, StringComparison.Ordinal);
+        var storedAt = fdm.IndexOf("var stored = await Task.Run(() => DecompressVerifyAndWriteAsync(", StringComparison.Ordinal);
+        Expect(storedAt > 0 && persist > storedAt && finalized > persist,
+            "437: the file is persisted and marked Finalized only after DecompressVerifyAndWriteAsync (the write) returned");
+        Expect(fc.Contains("DownloadFinalizeRules.WriteWorkers(dalamudUtilService.IsWine)")
+            && fc.Contains("if (writeWorkers > 1)")
+            && fc.Contains("if (_writePool != null)")
+            && fc.Contains("_writePool.RunAsync(() =>")
+            && fc.Contains("_writePool?.Dispose();"),
+            "437: finalize writes use the write pool on PC and the single disk thread on Wine/Mac; Dispose drains the pool");
+        Expect(fc.Contains("LowPriorityFile.WriteAllBytesWithTimes(filePath, decompressedFile, creationUtc, lastAccessUtc, lastWriteUtc);")
+            && !fc.Contains("_writePool.RunAsync(() =>\n                {\n                    LowPriorityFile.WriteAllBytes(filePath"),
+            "437: the pool writes the same stamped file as before (no new write path)");
+        Expect(bdw.Contains("Volatile.Read(ref _externalWrites) == 0 && _idle.TryDequeue(out var idle)")
+            && bdw.Contains("public void BeginExternalWrite()") && bdw.Contains("public void EndExternalWrite()")
+            && fc.Contains("_disk.BeginExternalWrite();") && fc.Contains("_disk.EndExternalWrite();"),
+            "437: idle maintenance still waits while a finalize write is pending, now also on the pool");
+    }
+}
+
+
+// 1.15.6.439: finalize priority (tier-ordered gate, byte budget and write pool) + same-hash write dedupe.
+{
+    FinalizePriorityTests.Run(Expect);
+
+    // Wiring pins.
+    var fdmF = FindSource("PlayerSync", "WebAPI", "Files", "FileDownloadManager.cs");
+    var fcF = FindSource("PlayerSync", "FileCache", "FileCompactor.cs");
+    var ftoF = FindSource("PlayerSync", "WebAPI", "Files", "FileTransferOrchestrator.cs");
+    Expect(fdmF != null && fcF != null && ftoF != null, "439: sources found");
+    if (fdmF != null && fcF != null && ftoF != null)
+    {
+        var fdm = File.ReadAllText(fdmF).Replace("\r\n", "\n");
+        var fc = File.ReadAllText(fcF).Replace("\r\n", "\n");
+        var fto = File.ReadAllText(ftoF).Replace("\r\n", "\n");
+        var bodyStart = fdm.IndexOf("DecompressVerifyAndWriteAsync(DownloadFileTransfer", StringComparison.Ordinal);
+        var body = bodyStart > 0 ? fdm[bodyStart..] : string.Empty;
+        Expect(fdm.Contains("private static readonly TieredGate s_finalizeGate = new(DownloadFinalizeRules.Concurrency(LowPriorityFile.IsWine, Environment.ProcessorCount));"),
+            "439: FileDownloadManager uses TieredGate for s_finalizeGate");
+        Expect(fdm.Contains("var finalizeTier = Math.Min(batchTier, _orchestrator.GetTier(batchInfo.Pair, directDownload.Hash));")
+            && fdm.Contains("DecompressVerifyAndWriteAsync(directDownload, payload, finalFilename, origin, fileExtension, batchInfo, finalizeTier)"),
+            "439: FileDownloadManager computes per-file tier and passes it into DecompressVerifyAndWriteAsync");
+        Expect(body.Contains("tier: tier")
+            && body.Contains("_fileCompactor.WriteAllBytesWithTimesAsync(finalFilename, bytes, creationUtc, DateTime.UtcNow, lastWriteUtc, CancellationToken.None, tier)"),
+            "439: DecompressVerifyAndWriteAsync passes tier to FinalizePipeline.RunAsync and FileCompactor.WriteAllBytesWithTimesAsync");
+        Expect(fto.Contains("public int GetTier(MareSynchronos.PlayerData.Pairs.Pair? pair, string? fileHash) => _priorityQueue.GetTier(pair, fileHash);"),
+            "439: FileTransferOrchestrator exposes per-file GetTier for finalize");
+        Expect(fc.Contains("private readonly MareSynchronos.WebAPI.Files.InFlightWrites _inFlightWrites = new();")
+            && fc.Contains("await _inFlightWrites.RunAsync(key, slot =>")
+            && fc.Contains("slot.Attach(promoter);")
+            && fc.Contains("await _inFlightWrites.RunAsync(key, () => _disk.RunAsync(() =>"),
+            "439: FileCompactor deduplicates concurrent writes on both the write-pool and disk-worker paths and promotes queued writes");
+        Expect(fc.Contains("int tier = MareSynchronos.WebAPI.Files.PriorityTiers.Everyone")
+            && fc.Contains("}, tier, out var promoter);"),
+            "439: FileCompactor passes tier to FinalizeWritePool.RunAsync");
+    }
+}
+
+
+// 1.15.6.438: Auto Height Pausing is back under Performance; VierAI > Height Pause is gone (UI-only, config keys unchanged).
+{
+    var perfF = FindSource("PlayerSync", "UI", "SettingsUi.Performance.cs");
+    var vierF = FindSource("PlayerSync", "UI", "SettingsUi.VierAI.cs");
+    Expect(perfF != null && vierF != null, "438: Performance and VierAI UI sources found");
+    if (perfF != null && vierF != null)
+    {
+        var perf = File.ReadAllText(perfF).Replace("\r\n", "\n");
+        var vier = File.ReadAllText(vierF).Replace("\r\n", "\n");
+        Expect(perf.Contains("new(PerformanceTabs.Height, \"Auto Height Pausing\", DrawPerformanceHeightPausing)")
+            && perf.Contains("Height")
+            && perf.Contains("private void DrawPerformanceHeightPausing()")
+            && !perf.Contains("Auto Height Pausing is now under VierAI > Height Pause."),
+            "438: Auto Height Pausing is a Performance tab again, with no VierAI pointer");
+        Expect(!vier.Contains("VierAITabs.Height")
+            && !vier.Contains("DrawVierAIHeight")
+            && !vier.Contains("Height Pause")
+            && !vier.Contains("Performance > Auto Height Pausing"),
+            "438: the VierAI > Height Pause section is removed");
+        Expect(!perf.Contains("Allow players playing a whitelisted sound past the height limit")
+            && !perf.Contains("HeightPauseAllowWhitelistedSound")
+            && !vier.Contains("HeightPauseAllowWhitelistedSound"),
+            "438: the removed whitelist-sound override is still gone");
+    }
+}
+
+// 1.15.6.440 / 1.15.6.441: write pool priority, strict tier priority, budget-before-gate, wake-all, debounced saves, per-tier stage timings, P1/P2/P3/P4, V2/V3/B1/A2.
+Build440Tests.Run(Expect, parts => FindSource(parts));
+
+// 1.15.6.442: texture-cap GPU-size estimator, present-player pruning + recent list, 2h history ring + markers, per-bucket attribution, window wiring.
+Build442Tests.Run(Expect, parts => FindSource(parts));
+
+// Next build (delta): drawn delta for the perf warning triangle count on the main window.
+PerfDeltaTests.Run(Expect, parts => FindSource(parts));
+
+// 1.15.6.443: DJ / sound-only fixes (pair-level whitelist priority, 8 s verify + late-load cancel + 1 retry, mid-loop removal, diagnostics).
+Build443Tests.Run(Expect, parts => FindSource(parts));
+
+// 1.15.6.444: Audit Bot NO-GO blockers (framework-thread reapply, SSRF guard, apply cleanup, file swaps & expansion bounds, Discord OAuth URI).
+Build444Tests.Run(Expect, parts => FindSource(parts));
 
 if (failed != 0)
 {
@@ -2329,7 +3889,7 @@ internal sealed class UnmuteSim
     public EndResult End()
     {
         if (_running) { AppliedMuted = _pendingState; _running = false; }
-        if (!_gate.TryTake(out var byUser)) return new EndResult(false, false, false);
+        if (!_gate.TryTake(out var byUser, out _)) return new EndResult(false, false, false);
         var before = AppliedMuted;
         var redraw = SoundOnlyRefreshRule.FilterChanged(true, before ? "sig-muted" : "sig-unmuted", _wantMuted ? "sig-muted" : "sig-unmuted");
         AppliedMuted = _wantMuted;

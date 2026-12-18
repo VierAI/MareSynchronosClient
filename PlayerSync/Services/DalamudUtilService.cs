@@ -207,7 +207,7 @@ public partial class DalamudUtilService : IHostedService, IMediatorSubscriber
     /// <returns>Whether the given expansion is installed.</returns>
     public bool IsExpansionInstalled(int index)
     {
-        return (InstalledExpansions & (1UL << index)) != 0;
+        return PlayerSync.Validation.ValidationUtils.IsExpansionInstalled(InstalledExpansions, index);
     }
 
     private Lazy<ulong> RebuildCID() => new(GetCID);

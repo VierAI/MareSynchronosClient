@@ -53,7 +53,25 @@ public static class NoiseFilter
         if (whitelist) cfg.NoisesWhitelist = words;
         else cfg.NoisesBlacklist = words;
         VierAIConfigStore.MarkDirty();
+        // 1.15.6.425: listeners act at once (blacklist: silence players now; whitelist: re-tier waiting downloads) instead of
+        // waiting for the next once-a-second check. A failing listener must not break the editor.
+        var changed = Changed;
+        if (changed == null) return;
+        foreach (Action<bool> listener in changed.GetInvocationList())
+        {
+            try { listener(whitelist); }
+            catch (Exception) { /* the periodic check still catches up */ }
+        }
     }
+
+    /// <summary>1.15.6.425: raised after <see cref="Publish"/> (true = the whitelist changed, false = the blacklist).</summary>
+    public static event Action<bool>? Changed;
+
+    /// <summary>1.15.6.425: copies of the current words (trimmed, non-empty), for change comparisons.</summary>
+    public static string[] WhitelistWords() => (string[])Current().White.Clone();
+
+    /// <summary>1.15.6.425: copies of the current blacklist words.</summary>
+    public static string[] BlacklistWords() => (string[])Current().Black.Clone();
 
     /// <summary>1.15.6.210: the whitelist wins when a file matches both lists (owner: the whitelist wins for that file).</summary>
     public static NoiseFilterMatch Match(string? gamePathOrFile)
@@ -69,6 +87,10 @@ public static class NoiseFilter
     /// <summary>1.15.6.210: the file name contains a whitelisted word (kept and heard even while you have the player's sounds muted).</summary>
     public static bool IsWhitelisted(string? gamePathOrFile)
         => !string.IsNullOrEmpty(gamePathOrFile) && Contains(Current().White, Path.GetFileName(gamePathOrFile));
+
+    /// <summary>1.15.6.429: the file name contains a blacklisted word (never grants a whitelist match).</summary>
+    public static bool IsBlacklisted(string? gamePathOrFile)
+        => !string.IsNullOrEmpty(gamePathOrFile) && Contains(Current().Black, Path.GetFileName(gamePathOrFile));
 
     /// <summary>1.15.6.210: the whitelist words, for change detection (reapply muted pairs when it changes).</summary>
     public static string WhitelistSignature() => Current().WhiteSig;

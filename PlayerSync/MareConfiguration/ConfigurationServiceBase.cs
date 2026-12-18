@@ -26,6 +26,9 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     public T Current => _currentConfigInternal.Value;
     public abstract string ConfigurationName { get; }
     public string ConfigurationPath => Path.Combine(ConfigurationDirectory, ConfigurationName);
+    public virtual TimeSpan MinSaveInterval => TimeSpan.Zero;
+    public virtual bool WriteIndented => true;
+    public virtual TimeSpan MinBackupInterval => TimeSpan.Zero;
 
     public void Dispose()
     {

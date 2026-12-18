@@ -1033,6 +1033,7 @@ public sealed class FileCacheManager : MediatorSubscriberBase, IHostedService, I
                 try
                 {
                     File.Delete(brokenEntity.ResolvedFilepath);
+                    MareSynchronos.PlayerData.Pairs.FilesDirtyTracker.BumpGlobal(); // 1.15.6.427 (426 audit M-1): pairs may point at it; no light reapply until a full apply
                 }
                 catch (Exception ex)
                 {
@@ -1182,6 +1183,7 @@ public sealed class FileCacheManager : MediatorSubscriberBase, IHostedService, I
 
                             _logger.LogTrace("Deleting cache file {path} using {size} bytes on disk", filePath, fileSizeOnDisk);
                             File.Delete(filePath);
+                            MareSynchronos.PlayerData.Pairs.FilesDirtyTracker.BumpGlobal(); // 1.15.6.427 (426 audit M-1)
                         }
 
                         fileCachesToRemove.Add(fileCache);
@@ -1275,6 +1277,7 @@ public sealed class FileCacheManager : MediatorSubscriberBase, IHostedService, I
                         try
                         {
                             File.Delete(file);
+                            MareSynchronos.PlayerData.Pairs.FilesDirtyTracker.BumpGlobal(); // 1.15.6.427 (426 audit M-1)
                             deletedFiles++;
                         }
                         catch (Exception ex)

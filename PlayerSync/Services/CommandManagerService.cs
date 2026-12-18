@@ -110,6 +110,7 @@ public sealed class CommandManagerService : IDisposable
         $"\t {alias} toggle - Disconnects from PlayerSync, if connected. Connects to PlayerSync, if disconnected" + Environment.NewLine +
         $"\t {alias} toggle on|off - Connects or disconnects to PlayerSync respectively" + Environment.NewLine +
         $"\t {alias} pav - Opens the PlayerSync Pair Analysis Viewer window" + Environment.NewLine +
+        $"\t {alias} texcap - Opens the PlayerSync Texture Cap Savings window" + Environment.NewLine +
         $"\t {alias} gpose - Opens the PlayerSync Character Data Hub window" + Environment.NewLine +
         $"\t {alias} analyze - Opens the PlayerSync Character Data Analysis window" + Environment.NewLine +
         $"\t {alias} broadcast - Toggles the Syncshell Broadcast feature" + Environment.NewLine +
@@ -214,6 +215,11 @@ public sealed class CommandManagerService : IDisposable
         else if (string.Equals(splitArgs[0], "pav", StringComparison.OrdinalIgnoreCase))
         {
             _mediator.Publish(new UiToggleMessage(typeof(PairAnalysisViewerUI)));
+        }
+        else if (string.Equals(splitArgs[0], "texcap", StringComparison.OrdinalIgnoreCase))
+        {
+            // 1.15.6.442: open/toggle the dedicated Texture Cap Savings window.
+            _mediator.Publish(new UiToggleMessage(typeof(TextureCapStatsUi)));
         }
         else if (string.Equals(splitArgs[0], "gpose", StringComparison.OrdinalIgnoreCase))
         {

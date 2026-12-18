@@ -474,6 +474,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             _serverConfigurationManager.RemovePendingPauseForUid(pair.UserData.UID);
             pair.ReapplyCachedData();
         }
+        else
+        {
+            // 1.15.6.442: pair paused; prune live texture-cap stats.
+            MareSynchronos.Services.TextureCap.TextureCapService.Instance?.OnPairPaused(pair.UserData.UID);
+        }
 
         RecreateLazy();
     }
@@ -511,6 +516,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
             _serverConfigurationManager.RemovePendingPauseForUid(pair.UserData.UID);
             pair.ClearLastKnownIdentity(); // 1.15.5.1411: identity follows the (auto-)unpause
             UnmuteSoundRestore.Reapply(pair, unmuted);
+        }
+        else
+        {
+            // 1.15.6.442: pair paused; prune live texture-cap stats.
+            MareSynchronos.Services.TextureCap.TextureCapService.Instance?.OnPairPaused(pair.UserData.UID);
         }
 
         RecreateLazy();
@@ -646,7 +656,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase
                 for (var i = 0; i < pairs.Count; i++)
                 {
                     if (i > 0) await Task.Delay(gap, cts.Token).ConfigureAwait(false);
-                    pairs[i].ReapplyCachedData(forced: true);
+                    pairs[i].ReapplyCachedDataLight("ReapplySweep"); // 1.15.6.426: no mods or redraw when the data is unchanged
                 }
             }
             catch (OperationCanceledException) { }

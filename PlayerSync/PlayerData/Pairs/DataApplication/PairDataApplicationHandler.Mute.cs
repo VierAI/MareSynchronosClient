@@ -51,6 +51,7 @@ public sealed partial class PairDataApplicationHandler
             if (t.Status != TaskStatus.RanToCompletion || version != Volatile.Read(ref _psyncScanVersion)) return;
             PSyncReferencedScdPaths = t.Result;
             Logger.LogDebug("{pair}: {count} .scd paths referenced by {files} applied .tmb/.pap/.avfx files", Pair.UserData.AliasOrUID, t.Result.Count, files.Length);
+            PSyncDiagUnmappedReferencedScds(t.Result, applied);
             PSyncUpdateMuteRedirects();
         }, TaskScheduler.Default);
     }

@@ -31,12 +31,18 @@ public static class LowPriorityFile
 
     public static FileStream Create(string path)
     {
-        return Open(path, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.SequentialScan);
+        return Open(path, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.SequentialScan, lowPriority: true);
+    }
+
+    // 1.15.6.440: normal-priority create for the finalize cache write path (not starved behind normal-priority readers/scanners).
+    public static FileStream CreateNormalPriority(string path)
+    {
+        return Open(path, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.SequentialScan, lowPriority: false);
     }
 
     public static FileStream OpenRead(string path)
     {
-        return Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.SequentialScan);
+        return Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.SequentialScan, lowPriority: true);
     }
 
     public static byte[] ReadAllBytes(string path)
@@ -151,13 +157,14 @@ public static class LowPriorityFile
     /// 1225: writes the file and stamps its creation, last-access and last-write times on the same open handle
     /// (one SetFileTime call), instead of three FileInfo setters that each open the file again afterwards.
     /// Falls back to the path-based setters if the handle call fails.
+    /// 1.15.6.440: finalize cache writes use normal I/O priority (no IoPriorityHintVeryLow) so competing readers/scanners do not starve them.
     /// </summary>
     public static void WriteAllBytesWithTimes(string path, ReadOnlySpan<byte> data, DateTime creationUtc, DateTime lastAccessUtc, DateTime lastWriteUtc)
     {
         bool stamped = false;
         try
         {
-            using var stream = Create(path);
+            using var stream = CreateNormalPriority(path);
             WriteChunks(stream, data);
             stream.Flush();
             stamped = TrySetTimes(stream.SafeFileHandle, creationUtc, lastAccessUtc, lastWriteUtc);
@@ -213,7 +220,7 @@ public static class LowPriorityFile
         _ = SetFileInformationByHandle(handle, FileIoPriorityHintInfoClass, ref info, Marshal.SizeOf<FileIoPriorityHintInfo>());
     }
 
-    private static FileStream Open(string path, FileMode mode, FileAccess access, FileShare share, FileOptions options)
+    private static FileStream Open(string path, FileMode mode, FileAccess access, FileShare share, FileOptions options, bool lowPriority = true)
     {
         if (s_isWine)
         {
@@ -222,7 +229,8 @@ public static class LowPriorityFile
         }
 
         var stream = new FileStream(path, mode, access, share, ChunkSize, options);
-        TrySetVeryLow(stream.SafeFileHandle);
+        if (lowPriority)
+            TrySetVeryLow(stream.SafeFileHandle);
         return stream;
     }
 

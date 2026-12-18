@@ -164,7 +164,7 @@ public partial class SettingsUi
             cfg.PerfWarningInVisiblePane = perfPane;
             VierAIConfigStore.MarkDirty();
         }
-        _uiShared.DrawHelpText("Next to a visible pair, show only the value that is over your warning limit in Settings > Performance, e.g. \"277M\" (VRAM) or \"325kT\" (triangles). Yellow = over warning, red = over auto-pause. Nothing is shown when they are under your limits.");
+        _uiShared.DrawHelpText("Next to a visible pair, show only the value that is over your warning limit in Settings > Performance, e.g. \"277M\" (VRAM) or \"325k\" followed by a triangle symbol (triangles). Yellow = over warning, red = over auto-pause. Nothing is shown when they are under your limits.");
         var perfChat = cfg.PerfWarningInChat;
         if (ImGui.Checkbox("Show perf warning in chat", ref perfChat))
         {

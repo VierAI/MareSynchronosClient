@@ -172,7 +172,7 @@ public sealed class PSyncCrowdService : DisposableMediatorSubscriberBase, IHoste
             if (!PSyncCrowd.PendingReapply.ContainsKey(uid) || PSyncCrowd.HoldsApply(pair)) continue;
             PSyncCrowd.PendingReapply.TryRemove(uid, out _);
             Logger.LogDebug("PSync: hold lifted for {pair}, reapplying", pair.PairUIDName);
-            pair.ReapplyCachedData(forced: true);
+            pair.ReapplyCachedDataLight(); // 1.15.6.426: no mods or redraw when the data is unchanged
         }
         var visibleUids = visible.Select(p => p.UserData.UID).ToHashSet(StringComparer.Ordinal);
         foreach (var uid in PSyncCrowd.PendingReapply.Keys.ToList())

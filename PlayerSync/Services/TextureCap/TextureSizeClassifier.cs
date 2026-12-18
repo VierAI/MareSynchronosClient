@@ -19,7 +19,24 @@ public sealed class TextureSizeClassifier
 
     /// <summary>One texture file. <see cref="Cap"/> 0 means no cap.</summary>
     /// <summary>1.15.6.421: <see cref="Clamp"/> = the clamp decided the cap (its own cache key, HASH_clampN below 4k).</summary>
-    public sealed record TextureDecision(string Hash, string FilePath, int Cap, float LargestModelMetres, bool Eye, string Reason, bool Clamp = false);
+    /// <summary>1.15.6.426: <see cref="Part"/> = gear/weapon/body by game paths (model, material, texture); Gear only keeps Body at full size.</summary>
+    /// <summary>1.15.6.442: <see cref="Bucket"/> = exact rule bucket that decided this cap (for per-bucket VRAM savings breakdown).</summary>
+    public sealed record TextureDecision(string Hash, string FilePath, int Cap, float LargestModelMetres, bool Eye, string Reason, bool Clamp = false, TexturePart Part = TexturePart.Gear, CapBucket Bucket = CapBucket.None);
+
+    /// <summary>1.15.6.426: reason text for a body texture left alone by "Gear only".</summary>
+    public const string GearOnlyReason = "body texture kept full size (Gear only)";
+
+    /// <summary>1.15.6.426: the part of a texture file from all its game paths (Body wins).</summary>
+    public static TexturePart PartOfPaths(IEnumerable<string> paths, IReadOnlyDictionary<string, TexturePart>? known = null)
+    {
+        var part = TexturePart.Gear;
+        foreach (var p in paths)
+        {
+            part = TextureCapRules.Combine(part, TextureCapRules.PartOfPath(p));
+            if (known != null && known.TryGetValue(p, out var k)) part = TextureCapRules.Combine(part, k);
+        }
+        return part;
+    }
 
     // Below this the bounding box is treated as missing (some tools write zero boxes).
     private const float MinValidDimension = 0.0005f;
@@ -91,9 +108,9 @@ public sealed class TextureSizeClassifier
         // and only cap files whose longest side is above the clamp size (1.15.6.421: 1k/2k/4k). Protected maps are left alone.
         var clampOn = cfg.TextureCapClamp4K;
         var clampPx = TextureCapTiers.NormalizeClampPx(cfg.TextureCapClampPx);
-        if (!cfg.TextureCapEnabled && clampOn)
-            return ClassifyClampOnly(map, clampPx, ct);
-        if (!cfg.TextureCapEnabled)
+        var scope = TextureCapRules.NormalizeScope(cfg.TextureCapScope);
+        // 1.15.6.426: clamp-only also walks models and materials (cached) so Gear only can tell body textures at mod paths.
+        if (!cfg.TextureCapEnabled && !clampOn)
             return [];
 
         var mtrlByName = map.Keys.Where(k => k.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
@@ -102,6 +119,7 @@ public sealed class TextureSizeClassifier
 
         // 1) material game path -> largest model using it
         var mtrlLargest = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        var mtrlPart = new Dictionary<string, TexturePart>(StringComparer.OrdinalIgnoreCase); // 1.15.6.426
         foreach (var (gamePath, file) in map)
         {
             ct.ThrowIfCancellationRequested();
@@ -117,7 +135,10 @@ public sealed class TextureSizeClassifier
                     ? (mtrlByName.TryGetValue(material.TrimStart('/'), out var list) ? list : [])
                     : (map.ContainsKey(material) ? [material] : []);
                 foreach (var t in targets)
+                {
                     mtrlLargest[t] = Math.Max(mtrlLargest.GetValueOrDefault(t), model.MaxDimension);
+                    mtrlPart[t] = TextureCapRules.Combine(mtrlPart.GetValueOrDefault(t), TextureCapRules.Combine(TextureCapRules.PartOfPath(gamePath), TextureCapRules.PartOfPath(t)));
+                }
             }
         }
 
@@ -126,6 +147,7 @@ public sealed class TextureSizeClassifier
         var texReason = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var eyes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var texPart = new Dictionary<string, TexturePart>(StringComparer.OrdinalIgnoreCase); // 1.15.6.426
         foreach (var (gamePath, file) in map)
         {
             ct.ThrowIfCancellationRequested();
@@ -135,6 +157,7 @@ public sealed class TextureSizeClassifier
             var mtrl = _materials.GetOrAdd(hash, _ => ReadMtrl(file));
             if (mtrl == null) continue;
             var owned = mtrlLargest.TryGetValue(gamePath, out var dim);
+            var ownerPart = mtrlPart.TryGetValue(gamePath, out var mp) ? mp : TextureCapRules.PartOfPath(gamePath);
             foreach (var texPath in mtrl.TexturePaths)
             {
                 if (string.IsNullOrEmpty(texPath)) continue;
@@ -144,6 +167,7 @@ public sealed class TextureSizeClassifier
                 foreach (var candidate in new[] { normal, dx11 })
                 {
                     if (!map.ContainsKey(candidate)) continue;
+                    texPart[candidate] = TextureCapRules.Combine(texPart.GetValueOrDefault(candidate), ownerPart);
                     if (!owned) { blocked.Add(candidate); texReason[candidate] = "material not used by a modded model"; continue; }
                     if (IsProtected(candidate)) { blocked.Add(candidate); texReason[candidate] = "index/ID, VFX/UI or shared texture"; continue; }
                     texLargest[candidate] = Math.Max(texLargest.GetValueOrDefault(candidate), dim);
@@ -151,6 +175,9 @@ public sealed class TextureSizeClassifier
                 }
             }
         }
+
+        if (!cfg.TextureCapEnabled && clampOn)
+            return ClassifyClampOnly(map, clampPx, scope, texPart, ct);
 
         // 3) per texture file (several game paths can share one file); any blocked path blocks the file
         var result = new List<TextureDecision>();
@@ -161,15 +188,18 @@ public sealed class TextureSizeClassifier
             var hash = HashOf(group.Key);
             if (hash == null) continue;
             var paths = group.Select(g => g.Key).ToList();
+            var part = PartOfPaths(paths, texPart);
+            var scopeAllows = TextureCapRules.ScopeAllows(scope, part);
             var blockedPath = paths.FirstOrDefault(blocked.Contains);
             if (blockedPath != null)
             {
                 var blockedReason = texReason.GetValueOrDefault(blockedPath, "blocked");
                 var protectedPath = paths.Exists(IsProtected);
                 // Unowned textures still use VRAM: the clamp applies unless the file is a protected map/VFX/UI texture.
-                var blockedCap = (!protectedPath && clampOn) ? clampPx : 0;
+                var blockedCap = (!protectedPath && clampOn && scopeAllows) ? clampPx : 0;
                 result.Add(new TextureDecision(hash, group.Key, blockedCap, 0, false,
-                    blockedCap > 0 ? TextureCapTiers.ClampReason(clampPx) : blockedReason, Clamp: blockedCap > 0));
+                    blockedCap > 0 ? TextureCapTiers.ClampReason(clampPx) : (!protectedPath && clampOn && !scopeAllows ? GearOnlyReason : blockedReason), Clamp: blockedCap > 0, Part: part,
+                    Bucket: blockedCap > 0 ? CapBucket.Clamp : CapBucket.None));
                 continue;
             }
             var largest = paths.Max(p => texLargest[p]);
@@ -184,7 +214,14 @@ public sealed class TextureSizeClassifier
             var reason = eye && cfg.TextureCapEnabled && cap > 0 ? "capped as an eye texture"
                 : byClamp ? TextureCapTiers.ClampReason(clampPx)
                 : cap > 0 ? "capped by model size" : "model too large for a cap";
-            result.Add(new TextureDecision(hash, group.Key, cap, largest, eye, reason, Clamp: byClamp && !eye));
+            // 1.15.6.426: Gear only keeps body, face, eye, hair, ear, tail and mount textures at full size.
+            if (!scopeAllows && cap > 0) { cap = 0; reason = GearOnlyReason; byClamp = false; }
+            // 1.15.6.442: record exact rule bucket where the decision is made (without changing cache keys or cap choices).
+            var bucket = cap <= 0 ? CapBucket.None
+                : byClamp ? CapBucket.Clamp
+                : eye && cfg.TextureCapEnabled ? CapBucket.Eye
+                : TextureCapRules.BucketFor(cap, eye: false, clamp: false);
+            result.Add(new TextureDecision(hash, group.Key, cap, largest, eye, reason, Clamp: byClamp && !eye, Part: part, Bucket: bucket));
         }
 
         // 1.15.6.416: when the clamp is on, also cover received .tex files the tiers never saw (not tied to a modded
@@ -198,12 +235,18 @@ public sealed class TextureSizeClassifier
                 var hash = HashOf(group.Key);
                 if (hash == null || already.Contains(hash)) continue;
                 var paths = group.Select(g => g.Key).ToList();
+                var part = PartOfPaths(paths, texPart);
                 if (paths.Exists(IsProtected))
                 {
-                    result.Add(new TextureDecision(hash, group.Key, 0, 0, false, "index/ID, VFX/UI or shared texture"));
+                    result.Add(new TextureDecision(hash, group.Key, 0, 0, false, "index/ID, VFX/UI or shared texture", Part: part));
                     continue;
                 }
-                result.Add(new TextureDecision(hash, group.Key, clampPx, 0, false, TextureCapTiers.ClampReason(clampPx), Clamp: true));
+                if (!TextureCapRules.ScopeAllows(scope, part))
+                {
+                    result.Add(new TextureDecision(hash, group.Key, 0, 0, false, GearOnlyReason, Part: part));
+                    continue;
+                }
+                result.Add(new TextureDecision(hash, group.Key, clampPx, 0, false, TextureCapTiers.ClampReason(clampPx), Clamp: true, Part: part));
             }
         }
 
@@ -211,7 +254,7 @@ public sealed class TextureSizeClassifier
     }
 
     /// <summary>Clamp-only: no model or material I/O. Header dimensions first; textures already within the clamp size are left alone.</summary>
-    private List<TextureDecision> ClassifyClampOnly(Dictionary<string, string> map, int clampPx, CancellationToken ct)
+    private List<TextureDecision> ClassifyClampOnly(Dictionary<string, string> map, int clampPx, int scope, IReadOnlyDictionary<string, TexturePart> texPart, CancellationToken ct)
     {
         var result = new List<TextureDecision>();
         foreach (var group in map.Where(kv => kv.Key.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
@@ -226,8 +269,14 @@ public sealed class TextureSizeClassifier
             var headerRead = false;
             TexMipTrimmer.TexInfo header = default;
             if (!isProtected) headerRead = TexMipTrimmer.TryReadHeader(group.Key, out header);
+            var part = PartOfPaths(paths, texPart);
+            if (!TextureCapRules.ScopeAllows(scope, part))
+            {
+                result.Add(new TextureDecision(hash, group.Key, 0, 0, false, GearOnlyReason, Part: part));
+                continue;
+            }
             var (cap, reason) = TextureCapTiers.ClampOnlyDecision(isProtected, headerRead, header.Width, header.Height, clampPx);
-            result.Add(new TextureDecision(hash, group.Key, cap, 0, false, reason, Clamp: cap > 0));
+            result.Add(new TextureDecision(hash, group.Key, cap, 0, false, reason, Clamp: cap > 0, Part: part, Bucket: cap > 0 ? CapBucket.Clamp : CapBucket.None));
         }
         return result;
     }

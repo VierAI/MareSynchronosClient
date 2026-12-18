@@ -97,6 +97,10 @@ public static partial class VariousExtensions
 
     public static Dictionary<ObjectKind, HashSet<PlayerChanges>> CheckUpdatedData(this CharacterData newData, Guid applicationBase,
         CharacterData? oldData, ILogger logger, PairHandler cachedPlayer, bool forceApplyCustomization, bool forceApplyMods, bool diag = true)
+        => CheckUpdatedData(newData, applicationBase, oldData, logger, cachedPlayer, forceApplyCustomization, forceApplyMods, diag, allowSenderNetSoundRemoval: false);
+
+    public static Dictionary<ObjectKind, HashSet<PlayerChanges>> CheckUpdatedData(this CharacterData newData, Guid applicationBase,
+        CharacterData? oldData, ILogger logger, PairHandler cachedPlayer, bool forceApplyCustomization, bool forceApplyMods, bool diag, bool allowSenderNetSoundRemoval)
     {
         oldData ??= new CharacterData();
 
@@ -169,13 +173,23 @@ public static partial class VariousExtensions
                             // transients differ (setting, on by default in internal builds). Face/hair/tail or
                             // any non-sound transient (VFX, animation, etc.) still redraws.
                             soundOnlyTransients = IsSoundOnlyReplacementDiff(existingTransients, newTransients, comparer);
-                            // 1.15.6.421 (mute fix): sounds taken away (mute) must stop now, so a net .scd removal always redraws.
+                            // 1.15.6.421 (mute fix): sounds taken away (mute/blacklist/filter) must stop now, so a net .scd removal always redraws.
+                            // 1.15.6.443: a sender-driven mid-loop sound drop (between tracks, not caused by our mute/blacklist/filter)
+                            // stays on the sound-only path so MaybePromoteSoundOnlyRefreshAsync keeps it redraw-free only while looping.
                             if (soundOnlyTransients && SoundOnlyRefreshRule.IsNetSoundRemoval(existingTransients.Select(r => (IEnumerable<string>?)r.GamePaths),
                                     newTransients.Select(r => (IEnumerable<string>?)r.GamePaths)))
                             {
-                                soundOnlyTransients = false;
-                                logger.LogDebug("[BASE-{appbase}] Sounds removed (net) for {object}/{kind}; not a sound-only change, redrawing",
-                                        applicationBase, cachedPlayer, objectKind);
+                                if (!allowSenderNetSoundRemoval)
+                                {
+                                    soundOnlyTransients = false;
+                                    logger.LogDebug("[BASE-{appbase}] Sounds removed (net) for {object}/{kind}; not a sound-only change, redrawing",
+                                            applicationBase, cachedPlayer, objectKind);
+                                }
+                                else
+                                {
+                                    logger.LogDebug("[BASE-{appbase}] Sounds removed (net) by sender for {object}/{kind}; deferring redraw decision to looping-emote check",
+                                            applicationBase, cachedPlayer, objectKind);
+                                }
                             }
                             var skipSoundOnly = differentFace != true && differentHair != true && differentTail != true
                                 && differentTransients == true
@@ -246,7 +260,11 @@ public static partial class VariousExtensions
                     logger.LogDebug("[BASE-{appBase}] Updating {object}/{kind} (Diff manip data) => {change}", applicationBase, cachedPlayer, objectKind, PlayerChanges.ModManip);
 
                     changes.Add(PlayerChanges.ModManip);
-                    changes.Add(PlayerChanges.ForcedRedraw);
+                    // 1.15.6.426 (PFAF-26): a manipulation-only diff no longer redraws by itself. Setting the meta mod is a Penumbra
+                    // temp-mod change, and Glamourer re-flags the gear slots after it (its PenumbraAutoRedraw), which loads the new
+                    // gear meta. A forced apply still redraws (forceApplyMods), and so does any file diff that needs it (above).
+                    // 1.15.6.427 (426 audit M-2): a meta diff that touches RSP, EST, GMP, ATCH, SHP or ATR (or can't be decoded) redraws too.
+                    if (ManipRedrawRule.Redraw(forceApplyMods, oldData.ManipulationData, newData.ManipulationData)) changes.Add(PlayerChanges.ForcedRedraw);
                 }
 
                 if (!string.Equals(oldData.HeelsData, newData.HeelsData, StringComparison.Ordinal) || (forceApplyCustomization && !string.IsNullOrEmpty(newData.HeelsData)))

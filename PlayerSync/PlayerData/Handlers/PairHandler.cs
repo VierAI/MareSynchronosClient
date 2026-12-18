@@ -123,7 +123,11 @@ public sealed class PairHandler : DisposableMediatorSubscriberBase
         // Record it so the main-window Noises list can still show them with the mute reason.
         if (PSyncForeignSounds.IsMuteTarget(resourceLoad.FilePath))
         {
-            SoundActivity.OnMutedPlaySeen(Pair, DateTimeOffset.UtcNow);
+            // 1.15.6.436: a muted player's own footsteps (referenced by their animation files) are not a noise to list.
+            var knownOwn = (Pair.SoundOwnScdPaths?.Contains(resourceLoad.GamePath) ?? false)
+                || (Pair.PSyncReceivedScdPaths?.Contains(resourceLoad.GamePath) ?? false);
+            if (SoundListingRules.CountsAsMutedPlay(knownOwn, resourceLoad.GamePath))
+                SoundActivity.OnMutedPlaySeen(Pair, DateTimeOffset.UtcNow);
             return;
         }
         // Next build: only the pair's own synced sound files count (see SoundActivity.IsOwnSound).
@@ -134,32 +138,10 @@ public sealed class PairHandler : DisposableMediatorSubscriberBase
         {
             if (!PSyncForeignSounds.Counts(Pair, resourceLoad.GamePath, resourceLoad.FilePath, resourceLoad.Raw)) return;
             Pair.PSyncObserveForeignSound(resourceLoad.GamePath);
-            if (!PSyncForeignSounds.IsDiskPath(resourceLoad.FilePath))
-            {
-                // 1.15.6.205: not on disk. Checked against the game data: missing = a failed load that plays nothing (custom
-                // paths their data does not contain) and is not a noise; present = a game file, channel from its real bus.
-                var gameSrc = string.IsNullOrEmpty(resourceLoad.FilePath) ? resourceLoad.GamePath : ScdInfo.NormalizePath(resourceLoad.FilePath);
-                var gameGamePath = resourceLoad.GamePath;
-                var gameFilePath = resourceLoad.FilePath;
-                var gameAt = DateTimeOffset.UtcNow;
-                var known = ScdInfo.TryGetGameInfo(gameSrc);
-                if (known != null)
-                {
-                    ApplySoundLoad(gameGamePath, gameFilePath, gameAt, known.Value);
-                    return;
-                }
-                _ = ScdInfo.ClassifyGameFileAsync(gameSrc).ContinueWith(t =>
-                {
-                    var result = t.Status == TaskStatus.RanToCompletion ? t.Result : new ScdClass(true, false, 0);
-                    _ = _dalamudUtil.RunOnFrameworkThread(() =>
-                    {
-                        if (_charaHandler == null || !IsVisible) return;
-                        ApplySoundLoad(gameGamePath, gameFilePath, gameAt, result);
-                    });
-                }, TaskScheduler.Default);
-                return;
-            }
         }
+        // 1.15.6.436: only a modded file on disk is a played custom sound. A sound the game resolves from its own data (footsteps,
+        // weapon and ability sounds, a swap to a game file, any raw load) is never listed; it is still observed above for muting.
+        if (!SoundListingRules.CountsAsPlayedSound(resourceLoad.Raw, false, ScdInfo.NormalizePath(resourceLoad.FilePath ?? string.Empty))) return;
 
         // Fork: sound activity state machine and Noise makers window.
         // 1210: the SCD header decides failed / short / looping / long (cached; read off the game thread the first time).
@@ -186,6 +168,13 @@ public sealed class PairHandler : DisposableMediatorSubscriberBase
 
     private void ApplySoundLoad(string gamePath, string filePath, DateTimeOffset loadedAt, ScdClass info)
     {
+        // 1.15.6.424: a blacklisted sound the auto-mute removed from this pair's data plays nothing. It is not a noise, not a failed load,
+        // and must not restart the Noises fade timer (a blocked load kept the row listed for the whole fade).
+        if (Pair.PSyncIsStrippedPath(gamePath))
+        {
+            Logger.LogDebug("Sound load for {pair} ignored: stripped (blacklisted) {gamePath}", Pair.UserData.AliasOrUID, gamePath);
+            return;
+        }
         if (!info.Valid)
         {
             // Next build: never replaces ACTIVE/FADING; a path failing repeatedly is ignored for a while (SoundActivity).

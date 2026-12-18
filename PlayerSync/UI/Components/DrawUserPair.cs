@@ -751,19 +751,22 @@ public class DrawUserPair
         }
 
         // PSync perf warning (Visible section only): shows ONLY the metric(s) over your warning threshold, e.g. "277M" or
-        // "325kT" (both: "277M · 325kT"). Yellow = over warning, red = over auto-pause. Nothing is shown when nothing is over.
+        // "325kΔ" (both: "277M · 325kΔ"; the delta is drawn, not a glyph). Yellow = over warning, red = over auto-pause. Nothing is shown when nothing is over.
         if (_pair.IsVisible && MareSynchronos.Services.VierAIConfigStore.Current.PerfWarningInVisiblePane)
         {
             var w = MareSynchronos.Services.PSyncPerfWarning.Evaluate(_pair, _performanceConfigService.Current);
             if (w.Any)
             {
-                var parts = new List<(string Text, bool Red)>(2);
-                if (w.VramWarn) parts.Add((MareSynchronos.Services.PSyncPerfWarning.VramText(_pair.LastAppliedApproximateVRAMBytes), w.VramPause));
-                if (w.TrisWarn) parts.Add((MareSynchronos.Services.PSyncPerfWarning.TrisText(_pair.LastAppliedDataTris), w.TrisPause));
+                // Next build (delta): triangle count ends with a drawn delta symbol instead of "T" (the font has no guaranteed delta glyph).
+                var parts = new List<(string Text, bool Red, bool Tris)>(2);
+                if (w.VramWarn) parts.Add((MareSynchronos.Services.PSyncPerfWarning.VramText(_pair.LastAppliedApproximateVRAMBytes), w.VramPause, false));
+                if (w.TrisWarn) parts.Add((MareSynchronos.Services.PerfDeltaLabel.TrisNumberText(_pair.LastAppliedDataTris), w.TrisPause, true));
                 var sepText = MareSynchronos.Services.PSyncPerfWarning.Separator;
                 var sepWidth = ImGui.CalcTextSize(sepText).X;
+                var fontSize = ImGui.GetFontSize();
+                var deltaAdvance = MareSynchronos.Services.PerfDeltaLabel.DeltaAdvance(fontSize);
                 float labelWidth = 0;
-                foreach (var p in parts) labelWidth += ImGui.CalcTextSize(p.Text).X;
+                foreach (var p in parts) labelWidth += ImGui.CalcTextSize(p.Text).X + (p.Tris ? deltaAdvance : 0);
                 if (parts.Count > 1) labelWidth += sepWidth;
                 currentRightSide -= labelWidth + spacingX;
                 ImGui.SameLine(currentRightSide);
@@ -778,10 +781,21 @@ public class DrawUserPair
                         x += sepWidth;
                     }
                     ImGui.SameLine(x, 0);
-                    using (ImRaii.PushColor(ImGuiCol.Text, parts[pi].Red ? ImGuiColors.DalamudRed : ImGuiColors.DalamudYellow))
+                    var partColor = parts[pi].Red ? ImGuiColors.DalamudRed : ImGuiColors.DalamudYellow;
+                    using (ImRaii.PushColor(ImGuiCol.Text, partColor))
                         ImGui.TextUnformatted(parts[pi].Text);
                     UiSharedService.AttachToolTip(MareSynchronos.Services.PSyncPerfWarning.Tooltip(_pair, w));
                     x += ImGui.CalcTextSize(parts[pi].Text).X;
+                    if (parts[pi].Tris)
+                    {
+                        var rMin = ImGui.GetItemRectMin();
+                        var rMax = ImGui.GetItemRectMax();
+                        var g = MareSynchronos.Services.PerfDeltaLabel.DeltaGeometry(rMax.X, rMin.Y, rMax.Y, fontSize);
+                        ImGui.GetWindowDrawList().AddTriangle(
+                            new System.Numerics.Vector2(g.ApexX, g.ApexY), new System.Numerics.Vector2(g.LeftX, g.BaseY), new System.Numerics.Vector2(g.RightX, g.BaseY),
+                            UiSharedService.Color(partColor), g.Thickness);
+                        x += deltaAdvance;
+                    }
                 }
             }
         }

@@ -33,13 +33,18 @@ public class VierAIConfig
     // 1.15.6.203: Noises filter. File-name words: whitelist = green highlight, blacklist = red highlight.
     public List<string> NoisesWhitelist { get; set; } = NoiseFilter.DefaultWhitelist();
     public List<string> NoisesBlacklist { get; set; } = NoiseFilter.DefaultBlacklist();
-    // 1.15.6.203: mute (per-pair sound mute) a player when a blacklisted sound loads for them.
     // 1.15.6.218: on by default (owner: blocking blacklisted sounds is the point of the blacklist; it can still be turned off).
+    // 1.15.6.440 (V2): controls removing/silencing blacklisted sounds (strip + per-path redirects); JSON key name kept for compatibility.
     public bool NoisesAutoMuteBlacklisted { get; set; } = true;
     // 1.15.6.218: the one-time switch of NoisesAutoMuteBlacklisted to on for existing configs was done. Turning it off later stays off.
     public bool NoisesAutoMuteDefaultOnApplied { get; set; } = false;
+    // 1.15.6.440 (V2): opt-in whole-player server-side mute when a blacklisted sound plays (requires NoisesAutoMuteBlacklisted). Off by default.
+    public bool NoisesMutePlayerOnBlacklisted { get; set; } = false;
     // 1.15.6.204: unmute a player you muted when they play a whitelisted sound (blacklist wins). Off by default.
     public bool NoisesAutoUnmuteWhitelisted { get; set; } = false;
+    // 1.15.6.424: players whose data holds a whitelisted sound (a DJ's tracks) download in the top priority tier. Off by default
+    // (a config from an older build has no such field and loads as off). Priority only: never changes mutes.
+    public bool NoisesPrioritizeWhitelistedSound { get; set; } = false;
     // 1.15.6.213: the one-time raise of pair loading from the old default 10 to 20 was done (or found another value).
     public bool PairLoadingDefault20Applied { get; set; } = false;
     // 1.15.6.205: players muted by the blacklist auto-mute (not by hand) that are still muted; lifted after the banned sound
@@ -146,6 +151,11 @@ public class VierAIConfig
     /// field, so existing users keep the clamp on at 4k. Other values are snapped when used (TextureCapTiers.NormalizeClampPx).
     /// </summary>
     public int TextureCapClampPx { get; set; } = 4096;
+
+    /// <summary>1.15.6.426: what the texture cap may shrink. 0 = Gear only (default; clothing, accessories, weapons), 1 = Gear and
+    /// bodies (also skin, face, hair, ears, tail, mounts; body textures need a redraw to reload). A config from before 426 has no
+    /// value and loads as Gear only.</summary>
+    public int TextureCapScope { get; set; } = 0;
 
     // 1.15.5.1217: memory/VRAM budget (off by default = unchanged behaviour), blocklist, missing-file auto retry.
     public bool MemoryBudgetEnabled { get; set; } = false;
@@ -584,7 +594,11 @@ public static class VierAIConfigStore
         Try(nameof(VierAIConfig.NoisesBlacklist), el => target.NoisesBlacklist = el.Deserialize<List<string>>() ?? NoiseFilter.DefaultBlacklist());
         Try(nameof(VierAIConfig.NoisesAutoMuteBlacklisted), el => target.NoisesAutoMuteBlacklisted = el.GetBoolean());
         Try(nameof(VierAIConfig.NoisesAutoMuteDefaultOnApplied), el => target.NoisesAutoMuteDefaultOnApplied = el.GetBoolean());
+        Try(nameof(VierAIConfig.NoisesMutePlayerOnBlacklisted), el => target.NoisesMutePlayerOnBlacklisted = el.GetBoolean());
         Try(nameof(VierAIConfig.NoisesAutoUnmuteWhitelisted), el => target.NoisesAutoUnmuteWhitelisted = el.GetBoolean());
+        Try(nameof(VierAIConfig.NoisesPrioritizeWhitelistedSound), el => target.NoisesPrioritizeWhitelistedSound = el.GetBoolean());
+        // 1.15.6.435: the height-pause whitelist override was removed. Ignore a leftover key so older config files still load.
+        Try("HeightPauseAllowWhitelistedSound", _ => { });
         Try(nameof(VierAIConfig.PairLoadingDefault20Applied), el => target.PairLoadingDefault20Applied = el.GetBoolean());
         Try(nameof(VierAIConfig.NoisesAutoMutedUids), el => target.NoisesAutoMutedUids = el.Deserialize<List<string>>() ?? new());
         Try(nameof(VierAIConfig.NoisesRecentExpireMinutes), el => target.NoisesRecentExpireMinutes = Math.Clamp(el.GetInt32(), 1, 60));
@@ -616,6 +630,7 @@ public static class VierAIConfigStore
         Try(nameof(VierAIConfig.TextureCapEnabled), el => target.TextureCapEnabled = el.GetBoolean());
         Try(nameof(VierAIConfig.TextureCapClamp4K), el => target.TextureCapClamp4K = el.GetBoolean()); // 1.15.6.416: missing = default on
         Try(nameof(VierAIConfig.TextureCapClampPx), el => target.TextureCapClampPx = el.GetInt32()); // 1.15.6.421: missing = 4096 (snapped to 1k/2k/4k when used)
+        Try(nameof(VierAIConfig.TextureCapScope), el => target.TextureCapScope = el.GetInt32()); // 1.15.6.426: missing = Gear only
         Try(nameof(VierAIConfig.TextureCapTinyMaxCm), el => target.TextureCapTinyMaxCm = el.GetSingle());
         Try(nameof(VierAIConfig.TextureCapTinyPx), el => target.TextureCapTinyPx = el.GetInt32());
         Try(nameof(VierAIConfig.TextureCapSmallMaxCm), el => target.TextureCapSmallMaxCm = el.GetSingle());

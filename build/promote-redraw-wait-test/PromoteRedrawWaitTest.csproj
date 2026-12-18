@@ -14,17 +14,51 @@
     <Compile Include="..\..\PlayerSync\PlayerData\Data\ApplySafety.cs" Link="ApplySafety.cs" />
     <Compile Include="..\..\PlayerSync\Services\TextureCap\TextureCapTiers.cs" Link="TextureCapTiers.cs" />
     <Compile Include="..\..\PlayerSync\Services\TextureCap\TexMipTrimmer.cs" Link="TexMipTrimmer.cs" />
+    <Compile Include="..\..\PlayerSync\Services\TextureCap\FirstApplyGate.cs" Link="FirstApplyGate.cs" />
+    <Compile Include="..\..\PlayerSync\Services\TextureCap\TextureCapRules.cs" Link="TextureCapRules.cs" />
+    <!-- 1.15.6.442: GPU-size estimator, live present/recent tracker, and 2-hour savings history ring (pure) -->
+    <Compile Include="..\..\PlayerSync\Services\TextureCap\TexGpuSizeEstimator.cs" Link="TexGpuSizeEstimator.cs" />
+    <Compile Include="..\..\PlayerSync\Services\TextureCap\TextureCapLiveTracker.cs" Link="TextureCapLiveTracker.cs" />
+    <Compile Include="..\..\PlayerSync\Services\TextureCap\TextureCapHistory.cs" Link="TextureCapHistory.cs" />
+    <Compile Include="..\..\PlayerSync\PlayerData\Data\ReapplyModeRule.cs" Link="ReapplyModeRule.cs" />
+    <!-- 1.15.6.427: manipulation diff rule and the files-dirty tracker (pure) -->
+    <Compile Include="..\..\PlayerSync\PlayerData\Data\ManipDiffRule.cs" Link="ManipDiffRule.cs" />
+    <!-- 1.15.6.429: height-pause whitelist override (pure) -->
+    <!-- 1.15.6.434: finalize concurrency / Finalizing label (pure) -->
+    <Compile Include="..\..\PlayerSync\WebAPI\Files\DownloadFinalizeRules.cs" Link="DownloadFinalizeRules.cs" />
+    <!-- 1.15.6.427 (PFAF-28): tier slot split, slot hand-over, overlay row rules (pure) -->
+    <Compile Include="..\..\PlayerSync\WebAPI\Files\TierSlots.cs" Link="TierSlots.cs" />
+    <Compile Include="..\..\PlayerSync\WebAPI\Files\SlotHandoff.cs" Link="SlotHandoff.cs" />
+    <Compile Include="..\..\PlayerSync\WebAPI\Files\DownloadRowRules.cs" Link="DownloadRowRules.cs" />
     <Compile Include="..\..\PlayerSync\Services\Usage\TransferUsage.cs" Link="TransferUsage.cs" />
     <Compile Include="..\..\PlayerSync\Utils\ApplyChangeSummary.cs" Link="ApplyChangeSummary.cs" />
     <Compile Include="..\..\PlayerSync\PlayerData\Data\SoundOnlyRefresh.cs" Link="SoundOnlyRefresh.cs" />
     <Compile Include="..\..\PlayerSync\PlayerData\Data\ReapplyAfterCurrent.cs" Link="ReapplyAfterCurrent.cs" />
     <Compile Include="..\..\PlayerSync\FileCache\CrashQuarantineRules.cs" Link="CrashQuarantineRules.cs" />
     <Compile Include="..\..\PlayerSync\Services\Crowd\PSyncBudgetOrder.cs" Link="PSyncBudgetOrder.cs" />
+    <!-- next build (delta): drawn triangle symbol for the perf warning triangle count (pure) -->
+    <Compile Include="..\..\PlayerSync\Services\Crowd\PerfDeltaLabel.cs" Link="PerfDeltaLabel.cs" />
     <Compile Include="..\..\PlayerSync\Services\Crowd\PSyncBudgetSettings.cs" Link="PSyncBudgetSettings.cs" />
+    <!-- 1.15.6.424: whitelisted-sound download priority (pure) -->
+    <Compile Include="..\..\PlayerSync\WebAPI\Files\PriorityTiers.cs" Link="PriorityTiers.cs" />
+    <Compile Include="..\..\PlayerSync\WebAPI\Files\WhitelistedSoundPriority.cs" Link="WhitelistedSoundPriority.cs" />
+    <Compile Include="..\..\PlayerSync\Services\StrippedSounds.cs" Link="StrippedSounds.cs" />
+    <!-- 1.15.6.436: what the Noises lists may show (pure) -->
+    <Compile Include="..\..\PlayerSync\Services\SoundListingRules.cs" Link="SoundListingRules.cs" />
+    <!-- 1.15.6.437: finalize write budget, pipeline and write pool (pure) -->
+    <Compile Include="..\..\PlayerSync\WebAPI\Files\FinalizeWrite.cs" Link="FinalizeWrite.cs" />
+    <!-- 1.15.6.440: debounced save gate, token redaction, bounded LZ4, URL/DNS validation (pure) -->
+    <Compile Include="..\..\PlayerSync\MareConfiguration\DebouncedSaveGate.cs" Link="DebouncedSaveGate.cs" />
+    <Compile Include="..\..\PlayerSync\WebAPI\SignalR\TokenRedaction.cs" Link="TokenRedaction.cs" />
+    <Compile Include="..\..\PlayerSync\WebAPI\Files\SafeLz4.cs" Link="SafeLz4.cs" />
+    <Compile Include="..\..\PlayerSync\WebAPI\SignalR\NetworkUrlValidation.cs" Link="NetworkUrlValidation.cs" />
+    <!-- 1.15.6.444: file swap path validation and expansion index bounds (pure) -->
+    <Compile Include="..\..\PlayerSync.Validation\ValidationUtils.cs" Link="ValidationUtils.cs" />
     <!-- 1.15.6.421 (420 audit F-1): profile picture decoding -->
     <Compile Include="..\..\PlayerSync\Utils\ImageTools.cs" Link="ImageTools.cs" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="K4os.Compression.LZ4.Legacy" Version="1.3.8" />
     <PackageReference Include="SixLabors.ImageSharp" Version="3.2.1" />
   </ItemGroup>
 </Project>

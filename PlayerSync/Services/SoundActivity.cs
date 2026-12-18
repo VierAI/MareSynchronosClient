@@ -152,19 +152,15 @@ public static class SoundActivity
         => IsListed(pair, now) || (pair.SoundStateSince != null && (pair.UserPair?.OwnPermissions.IsDisableSounds() ?? false));
 
     /// <summary>
-    /// Main-window Noises section: anyone who recently played a sound, with the same fade as the Noises window;
-    /// plus anyone whose sounds are silent because you muted them or their game channel is muted (with the mute reason).
+    /// Main-window Noises section: anyone who recently played a sound, with the same fade and the same game-channel hiding as the Noises window;
+    /// plus anyone you muted after they were heard making noise (with the mute reason).
     /// A muted play is redirected and is not IsListed noise, so those people are kept while you still have their sounds muted,
     /// but only after they actually played (or were heard while muted). People who only have .scd files are not included.
     /// </summary>
     public static bool IsListedInMainWindow(Pair pair, DateTimeOffset now)
-    {
-        if (IsListed(pair, now)) return true;
-        if (SoundChannelLog.HiddenByGameMute(pair.UserData.UID, now)) return true;
-        if (pair.UserPair?.OwnPermissions.IsDisableSounds() ?? false)
-            return pair.SoundStateSince != null || pair.SoundMutedPlayAt != null;
-        return false;
-    }
+        // 1.15.6.436: the same game-channel hiding as the standalone window (was: a hidden row was shown here with the mute reason).
+        => SoundListingRules.MainWindowListed(IsListed(pair, now), SoundChannelLog.HiddenByGameMute(pair.UserData.UID, now),
+            pair.UserPair?.OwnPermissions.IsDisableSounds() ?? false, pair.SoundStateSince != null || pair.SoundMutedPlayAt != null);
 
     /// <summary>A request redirected to the mute target: no sound plays (not a noise), but they did try to play while muted.</summary>
     public static void OnMutedPlaySeen(Pair pair, DateTimeOffset now)

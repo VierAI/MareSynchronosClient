@@ -39,6 +39,15 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         public CharacterData? ReceivedData; // fork: unfiltered copy, kept as the 'last received' data
         public required long Sequence;
         public bool ForceApplyCustomization = false;
+        public PSyncReapplyMode PSyncMode = PSyncReapplyMode.None; // 1.15.6.426: what the cached reapply asked for
+        public bool PSyncCollectionOurs = false;                      // 1.15.6.426: still drawn with the temp collection (light check)
+        public bool PSyncFilesIntact = false;                         // 1.15.6.427 (M-1): no missing/dirty files, applied paths exist (light check)
+        public FilesDirtyTracker.Snapshot PSyncFilesSnap;             // 1.15.6.427 (M-1): dirty counters taken before this apply
+        public bool PSyncLight = false;                               // 1.15.6.426: light reapply (no mods, no redraw)
+        public bool PSyncCapRefreshOnly = false;                      // 1.15.6.426: texture cap refresh (files mod + meta re-send only)
+        public SoundOnlyVerifier.PendingFallback? PSyncSoundOnlyFallback = null; // 1.15.6.443: pending sound-only fallback redraw
+        public bool PSyncCancelledFallback = false;                   // 1.15.6.443: fallback cancelled by a late matching .scd load
+        public bool PSyncSoundOnlyRemovalOnly = false;                // 1.15.6.443: pure sender-driven mid-loop sound removal (leave emote alone)
         public Dictionary<ObjectKind, HashSet<PlayerChanges>> CharacterDataToUpdate = [];
         public bool UpdateManip => CharacterDataToUpdate.Values.Any(v => v.Any(p => p == PlayerChanges.ModManip));
         public bool UpdateModdedPaths => CharacterDataToUpdate.Values.Any(v => v.Any(p => p == PlayerChanges.ModFiles));
@@ -108,6 +117,28 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
     private CharacterData? _cachedData = null;
     /// <summary>1.15.6.204: .scd game paths in the last received (unfiltered) data.</summary>
     public IReadOnlySet<string>? PSyncReceivedScdPaths { get; private set; }
+    // 1.15.6.424: the .scd paths of the data being applied, taken as soon as it arrives (before any download starts), for the
+    // "Prioritize players playing a whitelisted sound" option.
+    private readonly MareSynchronos.WebAPI.Files.WhitelistedSoundPriority _psyncWhitelistedSound = new();
+    /// <summary>1.15.6.425: this download hash is one of the pair's sound files (last received data).</summary>
+    public bool PSyncIsSoundFile(string hash) => _psyncWhitelistedSound.IsSoundFile(hash);
+    public bool PSyncHasWhitelistedSound => _psyncWhitelistedSound.Has(NoiseFilter.WhitelistSignature(), NoiseFilter.IsWhitelisted);
+
+    private void PSyncNoteIncomingSounds(CharacterData? data)
+    {
+        var paths = data == null ? null : MareSynchronos.WebAPI.Files.WhitelistedSoundPriority.ScdPathsOf(data.FileReplacements.Values.SelectMany(l => l).Select(r => (IEnumerable<string>?)r.GamePaths));
+        // 1.15.6.425 (424 audit L-2): the sound files' hashes, so only those get the top tier.
+        var soundHashes = data == null ? null : MareSynchronos.WebAPI.Files.WhitelistedSoundPriority.ScdHashesOf(data.FileReplacements.Values.SelectMany(l => l).Select(r => ((IEnumerable<string>?)r.GamePaths, (string?)r.Hash)));
+        var hitChanged = _psyncWhitelistedSound.Set(paths, NoiseFilter.WhitelistSignature(), NoiseFilter.IsWhitelisted, soundHashes);
+        PSyncDiagWhitelistedScdPresence(paths != null && PSyncHasWhitelistedSound, paths?.Count ?? -1);
+        if (!hitChanged) return;
+        var on = MareSynchronos.Services.VierAIConfigStore.Current.NoisesPrioritizeWhitelistedSound;
+        Logger.LogInformation("Priority: {pair} {state} a whitelisted sound in their data (Prioritize players playing a whitelisted sound is {option}){effect}",
+            Pair.UserData.AliasOrUID, paths != null && PSyncHasWhitelistedSound ? "now has" : "no longer has", on ? "on" : "off",
+            on ? ": re-evaluating download tiers" : string.Empty);
+        if (on) MareSynchronos.WebAPI.Files.DownloadPriorityQueue.Instance?.Retier("a whitelisted sound appearing or leaving in a player's data");
+        if (on) MareSynchronos.Services.PSyncCrowd.RequestBudgetEvaluation();
+    }
     private CharacterData? _pendingData = null;
     private Guid? _penumbraCollection;
     private CancellationTokenSource? _dataApplicationCancellationTokenSource = new();
@@ -171,6 +202,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         {
             if (msg.GameObjectHandler == _charaHandler)
             {
+                PSyncSupersedeSoundOnlyFallback();
                 Interlocked.Exchange(ref _redrawOnNextApplication, 1);
             }
         });
@@ -336,6 +368,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         if (!visible)
         {
             ForkResetDebounce();
+            PSyncSupersedeSoundOnlyFallback();
             if (_isPairValid)
             {
                 _isPairValid = false;
@@ -355,8 +388,13 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                 }
             }
 
+            // 1.15.6.442: player left view; prune from live texture-cap savings (kept in recent for visibility return).
+            MareSynchronos.Services.TextureCap.TextureCapService.Instance?.OnPairVisibilityChanged(Pair.UserData.UID, visible: false);
             return;
         }
+
+        // 1.15.6.442: player returned into view; restore live texture-cap stats if a light reapply keeps their capped temp mod.
+        MareSynchronos.Services.TextureCap.TextureCapService.Instance?.OnPairVisibilityChanged(Pair.UserData.UID, visible: true);
 
         if (visible && !_isPairValid)
         {
@@ -368,7 +406,8 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             {
                 Logger.LogDebug("Pair {pair} has cached data {data}", Pair.PairUIDName, HasCachedData);
                 // this is OK because it is not a SameThreadMessage
-                Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: true));
+                // 1.15.6.426 (PFAF-26): light (no mods, no redraw when nothing changed) and coalesced over 2.5 s against flaps.
+                PSyncRequestVisibilityReapply();
             }
         }
     }
@@ -448,6 +487,9 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
     {
         var runQueued = false;
         var queuedByUser = false;
+        var queuedForce = false;
+        var queuedLight = false;
+        var queuedCapRefresh = false;
         lock (_dataApplicationRunningLock)
         {
             if (_runningApplicationId == appId)
@@ -455,14 +497,15 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                 Logger.LogTrace("End for data application {id}", appId);
                 _runningApplicationId = null;
                 // 1.15.6.423: a reapply that was refused while this one ran (unmute during the mute redraw) runs now, once.
-                runQueued = _psyncReapplyAfterCurrent.TryTake(out queuedByUser);
+                // 1.15.6.440 (B1): preserve Light and CapRefresh flags across the queued reapply (Full wins over Light).
+                runQueued = _psyncReapplyAfterCurrent.TryTake(out queuedByUser, out queuedForce, out queuedLight, out queuedCapRefresh);
             }
             else
             {
                 Logger.LogTrace("End for data application called for a different application id! Running: {id} Called: {cid}", _runningApplicationId, appId);
             }
         }
-        if (runQueued) PSyncRunQueuedReapply(queuedByUser);
+        if (runQueued) PSyncRunQueuedReapply(queuedByUser, queuedForce, queuedLight, queuedCapRefresh);
     }
 
     // 1.15.6.423: see ReapplyAfterCurrent
@@ -472,27 +515,28 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
     /// 1.15.6.423: when an application is running, remember a forced cached reapply for when it ends and return true.
     /// Returns false when nothing is running (the caller starts the reapply itself). <paramref name="byUser"/> null means
     /// "by user if a user reapply (unmute, Reapply Last Data) is waiting".
+    /// 1.15.6.440 (B1): preserves Light and CapRefresh flags (Full wins over Light).
     /// </summary>
-    public bool PSyncQueueReapplyIfBusy(bool? byUser = null)
+    public bool PSyncQueueReapplyIfBusy(bool? byUser = null, bool force = true, bool light = false, bool capRefresh = false)
     {
         if (_psyncDisposed) return false;
         var user = byUser ?? Volatile.Read(ref _forkUserReapplyPending) == 1;
         lock (_dataApplicationRunningLock)
         {
             if (_runningApplicationId == null) return false;
-            _psyncReapplyAfterCurrent.Queue(user);
-            Logger.LogDebug("Reapply for {pair} queued until the running application {id} ends (by user: {user})", Pair.PairUIDName, _runningApplicationId, user);
+            _psyncReapplyAfterCurrent.Queue(user, force, light, capRefresh);
+            Logger.LogDebug("Reapply for {pair} queued until the running application {id} ends (by user: {user}, light: {light})", Pair.PairUIDName, _runningApplicationId, user, light);
         }
         return true;
     }
 
-    private void PSyncRunQueuedReapply(bool byUser)
+    private void PSyncRunQueuedReapply(bool byUser, bool force, bool light, bool capRefresh)
     {
         if (_psyncDisposed) return;
-        Logger.LogDebug("Running the reapply queued for {pair} (by user: {user})", Pair.PairUIDName, byUser);
+        Logger.LogDebug("Running the reapply queued for {pair} (by user: {user}, forced: {force}, light: {light})", Pair.PairUIDName, byUser, force, light);
         // the finished application may have taken the user flags (debounce bypass, full emote restart); set them again
         if (byUser) ForkBypassDebounceOnce();
-        Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: true));
+        Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: force, Caller: byUser ? "QueuedUserReapply" : "QueuedReapply", Light: light, CapRefresh: capRefresh));
     }
 
     public Dictionary<PlayerChanges, bool> GetPairPlayerChanges()
@@ -683,8 +727,11 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         }).ConfigureAwait(false);
     }
 
-    public async Task ApplyCharacterDataAsync(Guid applicationBase, CharacterData characterData, long sequence, CancellationToken topLevelToken, bool forceApplyCustomization = false)
+    public async Task ApplyCharacterDataAsync(Guid applicationBase, CharacterData characterData, long sequence, CancellationToken topLevelToken, bool forceApplyCustomization = false,
+        PSyncReapplyMode psyncMode = PSyncReapplyMode.None, bool psyncCollectionOurs = false, bool psyncFilesIntact = false)
     {
+        var soundOnlyFallback = s_psyncActiveSoundOnlyFallback.Value;
+        s_psyncActiveSoundOnlyFallback.Value = null;
         if (characterData == null)
         {
             Logger.LogWarning("[BASE-{appBase}] Tried to apply character data for {pair} but character data was null!", applicationBase, Pair.PairUIDName);
@@ -708,7 +755,15 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         Interlocked.Increment(ref _psyncApplyInFlight); // L1d: force re-download waits for this
         PSyncGlobalApplyStart(); // 1.15.6.215: compaction waits while any apply runs
         PSyncOnApplyStart(characterData.DataHash.Value); // 1.15.6.216: cancel a pending auto-fix check; count a requested auto-fix try
-        SoundOnlyVerifier.Shared.Supersede(Pair.ContendId); // 1.15.6.414: a newer apply ends an older sound-only wait (no redraw from it)
+        if (soundOnlyFallback == null)
+        {
+            SoundOnlyVerifier.Shared.Supersede(Pair.ContendId); // 1.15.6.414: a newer apply ends an older sound-only wait (no redraw from it)
+            PSyncSupersedeSoundOnlyFallback();
+        }
+        else
+        {
+            SoundOnlyVerifier.Shared.SupersedeArmed(Pair.ContendId);
+        }
         try
         {
 
@@ -726,10 +781,16 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             ApplicationBase = applicationBase,
             CharacterData = characterData,
             Sequence = sequence,
-            ForceApplyCustomization = forceApplyCustomization
+            ForceApplyCustomization = forceApplyCustomization,
+            PSyncMode = psyncMode,
+            PSyncCollectionOurs = psyncCollectionOurs,
+            PSyncFilesIntact = psyncFilesIntact,
+            PSyncFilesSnap = _psyncFilesTracker.Take(),
+            PSyncSoundOnlyFallback = soundOnlyFallback,
         };
 
         await ValidatePairDataApplicationReadiness(dataApplication, linkedToken).ConfigureAwait(false);
+        if (dataApplication.PSyncCancelledFallback) return;
 
         // this is a shortcut for instances where only addon data has changed and we don't want to check mod files again
         if (dataApplication.CharacterDataToUpdate.Count == 1 && dataApplication.CharacterDataToUpdate.TryGetValue(ObjectKind.Player, out var playerChanges) && playerChanges.Count == 1)
@@ -773,6 +834,8 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             PriorityWorkGate.Validation.Release();
         }
         await ApplyDataApplicationAsync(dataApplication, moddedPaths, linkedToken).ConfigureAwait(false);
+        if (dataApplication.PSyncSoundOnlyFallback is { IsPending: true } pendingFbDone)
+            SoundOnlyVerifier.Shared.SupersedeFallback(pendingFbDone);
         }
         finally
         {
@@ -791,7 +854,41 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             return; // probably don't just return, throw or something; to think about later
         }
 
-        await ApplyCharacterDataAsync(applicationBase, charaData, _currentVersion, topLevelToken, forceApplyCustomization).ConfigureAwait(false);
+        // 1.15.6.426: take what the reapply requests asked for (light, cap refresh, full). An apply that took Full and then fails
+        // or is cancelled puts Full back, so a later light request can't turn the needed full apply into a light one.
+        var psyncMode = PSyncTakeReapplyMode();
+        var soundOnlyFallback = PSyncTakePendingSoundOnlyFallback();
+        var wantsLight = (psyncMode & PSyncReapplyMode.Light) != 0 && (psyncMode & PSyncReapplyMode.Full) == 0;
+        var collectionOurs = wantsLight && await PSyncCollectionIsOursAsync().ConfigureAwait(false);
+        // 1.15.6.427 (426 audit M-1): a light reapply sends no mods, so it never refetches a missing file. Only go light when the pair has
+        // no missing files, nothing marked its files dirty and every file path the last apply set still exists; else the full path runs.
+        var filesIntact = wantsLight && await PSyncFilesIntactAsync().ConfigureAwait(false);
+        try
+        {
+            s_psyncActiveSoundOnlyFallback.Value = soundOnlyFallback;
+            await ApplyCharacterDataAsync(applicationBase, charaData, _currentVersion, topLevelToken, forceApplyCustomization, psyncMode, collectionOurs, filesIntact).ConfigureAwait(false);
+        }
+        catch
+        {
+            PSyncRestoreReapplyMode(psyncMode);
+            if (soundOnlyFallback != null)
+            {
+                if (soundOnlyFallback.IsPending && !_psyncDisposed && Pair.IsVisible)
+                {
+                    if (Interlocked.CompareExchange(ref _psyncSoundOnlyFallback, soundOnlyFallback, null) != null)
+                        SoundOnlyVerifier.Shared.SupersedeFallback(soundOnlyFallback);
+                }
+                else
+                {
+                    SoundOnlyVerifier.Shared.SupersedeFallback(soundOnlyFallback);
+                }
+            }
+            throw;
+        }
+        finally
+        {
+            s_psyncActiveSoundOnlyFallback.Value = null;
+        }
     }
 
     private void SetPairCharacterData(CharacterData? data)
@@ -804,7 +901,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             PSyncReceivedScdPaths = data == null ? null : new HashSet<string>(data.FileReplacements.Values.SelectMany(l => l).SelectMany(r => r.GamePaths)
                 .Where(p => p.EndsWith(".scd", StringComparison.OrdinalIgnoreCase)), StringComparer.OrdinalIgnoreCase);
             _pendingData = null;
-            if (data == null) { ForkSetApplied(null, null); Pair.SoundLastSustained = null; } // 1.15.6.207: data reset clears the restore sound
+            if (data == null) { ForkSetApplied(null, null); Pair.SoundLastSustained = null; PSyncNoteIncomingSounds(null); } // 1.15.6.207: data reset clears the restore sound
             PSyncCachedDataChanged();
         }
     }
@@ -826,6 +923,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         // Fork fix: filter a copy, so the cached 'last received' data keeps files we skip right now (muted sounds, animations,
         // VFX) and unmute/unpause can restore them; diff against what was actually applied.
         dataApplication.ReceivedData ??= characterData;
+        PSyncNoteIncomingSounds(characterData); // 1.15.6.424: before any download for this data starts
         PSyncNoteStripSignature(characterData); // 1.15.6.217: which blacklisted sounds get stripped (filter signature)
         characterData = RemoveNotSyncedFiles(characterData.DeepClone())!;
         dataApplication.CharacterData = characterData;
@@ -889,6 +987,44 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         Logger.LogDebug("[BASE-{appbase}] Hash for data is {newHash}, current cache hash is {oldHash}",
             applicationBase, characterData.DataHash.Value, cachedData?.DataHash.Value ?? "NODATA");
 
+        // 1.15.6.426 (PFAF-26): light reapply / texture cap refresh (ReapplyModeRule): same data, nothing else pending.
+        var psyncSameHash = string.Equals(characterData.DataHash.Value, cachedData?.DataHash.Value ?? string.Empty, StringComparison.Ordinal);
+        // 1.15.6.443: if this reapply was queued solely for a sound-only fallback redraw and a matching .scd arrived late,
+        // cancel it cleanly. Any unrelated redraw reason (different data, filter change, user reapply, blacklist silence, job change)
+        // supersedes the fallback so a late-load cancellation can never suppress an unrelated redraw.
+        if (dataApplication.PSyncSoundOnlyFallback is { } pendingFallback)
+        {
+            var unrelatedRedraw = !psyncSameHash
+                || filterChanged
+                || !string.Equals(characterData.DataHash.Value, pendingFallback.DataHash, StringComparison.Ordinal)
+                || Volatile.Read(ref _forkUserReapplyPending) != 0
+                || Volatile.Read(ref _psyncSilenceRedrawOnce) != 0
+                || Volatile.Read(ref _redrawOnNextApplication) != 0;
+            if (unrelatedRedraw)
+            {
+                SoundOnlyVerifier.Shared.SupersedeFallback(pendingFallback);
+                dataApplication.PSyncSoundOnlyFallback = null;
+            }
+            else if (pendingFallback.IsCancelled)
+            {
+                Interlocked.Exchange(ref _forkBypassDebounceOnce, 0);
+                Interlocked.Exchange(ref _psyncReapplyRedrawOnce, 0);
+                dataApplication.PSyncCancelledFallback = true;
+                _currentVersion = _pendingVersion;
+                Logger.LogInformation("[BASE-{appbase}] Sound-only fallback redraw for {pair} cancelled: expected .scd loaded late ({path})",
+                    applicationBase, Pair.UserData.AliasOrUID, ApplyChangeSummary.TruncateGamePath(pendingFallback.MatchedGamePath));
+                return Task.CompletedTask;
+            }
+        }
+        var psyncCapRefresh = ReapplyModeRule.IsCapRefresh(dataApplication.PSyncMode, forceApplyCustomization, psyncSameHash, filterChanged, _forceApplyMods);
+        var psyncLight = forceApplyCustomization && ReapplyModeRule.IsLight(dataApplication.PSyncMode, psyncSameHash, filterChanged,
+            ReapplyModeRule.RedrawArmed(Volatile.Read(ref _redrawOnNextApplication) != 0, Volatile.Read(ref _psyncSilenceRedrawOnce) != 0, Volatile.Read(ref _psyncReapplyRedrawOnce) != 0), _forceApplyMods,
+            dataApplication.PSyncCollectionOurs, dataApplication.PSyncFilesIntact);
+        // 1.15.6.427 (426 audit L-1): the fallback is Debug and names the pair by alias or UID, not UID:character name.
+        if ((dataApplication.PSyncMode & PSyncReapplyMode.Light) != 0 && !psyncLight && forceApplyCustomization)
+            Logger.LogDebug("[BASE-{appbase}] Reapply of {pair} is full, not light (same data {same}, filter changed {filter}, still in its collection {coll}, files intact {files})",
+                applicationBase, Pair.UserData.AliasOrUID, psyncSameHash, filterChanged, dataApplication.PSyncCollectionOurs, dataApplication.PSyncFilesIntact);
+
         // Fork: skip a forced re-apply of identical data seconds after the last finished apply (see PairDataApplicationHandler.Fork.cs)
 
         if (!filterChanged && ForkIsDuplicateApply(characterData.DataHash.Value, cachedData?.DataHash.Value, forceApplyCustomization))
@@ -905,7 +1041,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
 
 
         // Check if the pairs data is what we already expect, if we're not forcing it, just stop here
-        if (string.Equals(characterData.DataHash.Value, cachedData?.DataHash.Value ?? string.Empty, StringComparison.Ordinal) && !forceApplyCustomization && !filterChanged)
+        if (string.Equals(characterData.DataHash.Value, cachedData?.DataHash.Value ?? string.Empty, StringComparison.Ordinal) && !forceApplyCustomization && !filterChanged && !psyncCapRefresh)
         {
             _currentVersion = _pendingVersion;
             Mediator.Publish(new EventMessage(new DataApplicationEvent(applicationBase, DataApplicationStatus.Completed, Pair.PlayerName, Pair.UserData, nameof(ValidatePairDataApplicationReadiness), EventSeverity.Informational,
@@ -930,12 +1066,40 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         Mediator.Publish(new EventMessage(new DataApplicationEvent(applicationBase, DataApplicationStatus.Processing, Pair.PlayerName, Pair.UserData, nameof(ValidatePairDataApplicationReadiness), EventSeverity.Informational,
                 $"Processing data for {Pair.PairUIDName}.")));
 
-        _forceApplyMods |= forceApplyCustomization;
+        // 1.15.6.426: texture cap refresh: only the files mod (with the capped paths) and the meta re-send; Glamourer re-flags the
+        // gear slots after the temp-mod change by itself. No redraw. An armed redraw stays armed for the next apply.
+        if (psyncCapRefresh && !psyncLight)
+        {
+            dataApplication.PSyncCapRefreshOnly = true;
+            dataApplication.CharacterDataToUpdate = new() { [ObjectKind.Player] = [PlayerChanges.ModFiles] };
+            Logger.LogDebug("[BASE-{appbase}] Texture cap refresh for {player}: files mod and meta re-send only, no redraw", applicationBase, this);
+            return Task.CompletedTask;
+        }
+
+        // 1.15.6.426: a light reapply re-sends Glamourer and the other plugin data (forceApplyCustomization) without forcing the mods.
+        // Before, every forced reapply set _forceApplyMods, which adds ModFiles + ModManip + ForcedRedraw (a full redraw).
+        dataApplication.PSyncLight = psyncLight;
+        if (!psyncLight) _forceApplyMods |= forceApplyCustomization;
+        else Logger.LogDebug("[BASE-{appbase}] Light reapply of {player}: same data, still drawn with its collection; no mods, no redraw", applicationBase, this);
 
         // This is a huge check worth reviewing, this builds tha actual "changes" to apply. This dictionary gets passed through 4 method calls before doing anything
-        dataApplication.CharacterDataToUpdate = characterData.CheckUpdatedData(applicationBase, cachedData ?? new(), Logger, Pair.CachedPlayer!, forceApplyCustomization, _forceApplyMods);
+        // 1.15.6.443: distinguish a sender-driven mid-loop .scd drop (between tracks) from our own mute/blacklist/filter removal.
+        var senderSoundRemovalOnly = PSyncIsSenderOnlyNetSoundRemoval(cachedData, characterData, dataApplication.ReceivedData, filterChanged);
+        dataApplication.CharacterDataToUpdate = characterData.CheckUpdatedData(applicationBase, cachedData ?? new(), Logger, Pair.CachedPlayer!, forceApplyCustomization, _forceApplyMods, diag: true, allowSenderNetSoundRemoval: senderSoundRemovalOnly);
         var charaDataToUpdate = dataApplication.CharacterDataToUpdate;
+        if (psyncCapRefresh)
+        {
+            // light + cap refresh: also set the files mod (the capped paths), still no redraw
+            if (!charaDataToUpdate.TryGetValue(ObjectKind.Player, out var capPlayer)) charaDataToUpdate[ObjectKind.Player] = capPlayer = [];
+            capPlayer.Add(PlayerChanges.ModFiles);
+            dataApplication.PSyncCapRefreshOnly = true;
+        }
         PSyncNoteSoundOnlyExpected(cachedData, characterData, charaDataToUpdate); // 1.15.6.414: the new .scd files the sound-only watchdog waits for
+        dataApplication.PSyncSoundOnlyRemovalOnly = senderSoundRemovalOnly
+            && charaDataToUpdate.TryGetValue(ObjectKind.Player, out var soundOnlyCh)
+            && soundOnlyCh.Contains(PlayerChanges.SoundOnlyRefresh)
+            && !soundOnlyCh.Contains(PlayerChanges.ForcedRedraw)
+            && (_psyncSoundOnlyExpected?.Count ?? 0) == 0;
 
         if (_charaHandler != null && _forceApplyMods)
         {
@@ -946,6 +1110,16 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         if (charaDataToUpdate.TryGetValue(ObjectKind.Player, out var player) && Interlocked.Exchange(ref _redrawOnNextApplication, 0) == 1)
         {
             player.Add(PlayerChanges.ForcedRedraw);
+        }
+
+        // 1.15.6.426 (425 audit I-3): the blacklist silence redraw has its own flag, cleared with the user reapply flags when its reapply
+        // stops early (before, it used _redrawOnNextApplication and outlived a dropped reapply, redrawing a later unrelated apply).
+        // 1.15.6.440 (V3): one-shot reapply redraws (sound-only fallbacks & auto-heal) use _psyncReapplyRedrawOnce with the same lifecycle.
+        // Non-short-circuiting | ensures both one-shot flags are consumed together if both were armed.
+        if ((Interlocked.Exchange(ref _psyncSilenceRedrawOnce, 0) == 1) | (Interlocked.Exchange(ref _psyncReapplyRedrawOnce, 0) == 1))
+        {
+            if (!charaDataToUpdate.TryGetValue(ObjectKind.Player, out var silencePlayer)) charaDataToUpdate[ObjectKind.Player] = silencePlayer = [];
+            silencePlayer.Add(PlayerChanges.ForcedRedraw);
         }
 
         // Fork fix: files were added back or taken out by a permission change (mute/unmute): redraw so the game reloads them
@@ -1093,6 +1267,12 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                     PSyncHandleMissing(missingMappedPaths.Select(entry => entry.Key.Hash!).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), "mapped file missing on disk");
             }
 
+            if (toDownloadReplacements.Count == 0)
+            {
+                // 1.15.6.427 (426 audit M-1): nothing is missing any more; a stale entry from an earlier apply must not block light reapplies.
+                MissingFiles.Clear();
+            }
+
             if (toDownloadReplacements.Count > 0)
             {
                 // 1.15.6.409 (PFAF-10): do not apply (and redraw) with files still missing that could still arrive. Hold
@@ -1206,13 +1386,24 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
             {
                 if (file.Key.Hash == null)
                 {
-                    // Validate vanilla redirection
+                    // 1.15.6.444 (Blocker 5): validate vanilla redirection (file swap) paths to prevent rooted/UNC/.. injection
+                    // and guard expansionId bounds before indexing ExpansionNames.
+                    if (!ValidationUtils.IsValidFileSwapPath(file.Value) || !ValidationUtils.IsValidSwapGamePath(file.Key.GamePath))
+                    {
+                        ForkTrimVerified(_filesThatHaveBeenVerifiedBad);
+                        _filesThatHaveBeenVerifiedBad.TryAdd(file.Value ?? string.Empty, 0);
+                        Logger.LogWarning("{uid} ({name}): Rejected invalid file swap path {dest} for {source}.",
+                            Pair.UserData.UID, PlayerName, file.Value, file.Key.GamePath);
+                        moddedPaths.Remove(file.Key);
+                        continue;
+                    }
+
                     int expansionId = ValidationUtils.ParseExpansionId(file.Value);
                     if (!_dalamudUtil.IsExpansionInstalled(expansionId))
                     {
                         ForkTrimVerified(_filesThatHaveBeenVerifiedBad);
                         _filesThatHaveBeenVerifiedBad.TryAdd(file.Value, 0);
-                        string expansionName = expansionId < ExpansionNames.Length ? ExpansionNames[expansionId] : expansionId.ToString();
+                        string expansionName = ValidationUtils.FormatExpansionName(expansionId, ExpansionNames);
                         Logger.LogWarning("{uid} ({name}): File {dest} to be used as {source} is from the {expansionName} expansion which is not installed.",
                             Pair.UserData.UID, PlayerName, file.Value, file.Key.GamePath, expansionName);
                         moddedPaths.Remove(file.Key);
@@ -1376,8 +1567,17 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                     .OrderByDescending(entry => entry.Key.Hash == null)
                     .ThenBy(entry => entry.Key.Hash, StringComparer.Ordinal)
                     .First().Value, StringComparer.Ordinal);
+            // 1.15.6.425: a first apply (no cap decisions yet) waits briefly for the texture cap job, so the pair is applied once with
+            // the smaller copies; before, a forced reapply ~6 s later redrew them and restarted their sounds (DJ tracks).
+            if (MareSynchronos.Services.TextureCap.TextureCapService.Instance is { } psyncCap
+                && await psyncCap.WaitForFirstCapsAsync(Pair.UserData, moddedPathsData, dataApplication.UpdateModdedPaths, cancellationToken).ConfigureAwait(false))
+            {
+                Logger.LogDebug("[{applicationId}] {pair}: texture caps ready before the first apply", applicationId, Pair.PairUIDName);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
             // Fork: texture size cap (swaps to existing smaller copies, queues the rest in the background)
-            moddedPathsData = MareSynchronos.Services.TextureCap.TextureCapService.Instance?.ApplyCaps(Pair.UserData, moddedPathsData) ?? moddedPathsData;
+            // 1.15.6.426: what the pair now uses is only recorded when this apply sets the files mod (UpdateModdedPaths).
+            moddedPathsData = MareSynchronos.Services.TextureCap.TextureCapService.Instance?.ApplyCaps(Pair.UserData, moddedPathsData, dataApplication.UpdateModdedPaths) ?? moddedPathsData;
 
             if (dataApplication.UpdateModdedPaths)
             {
@@ -1439,6 +1639,11 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                 PSyncLastAppliedModPaths = snapshot;
                 PSyncLastAppliedSwapPaths = moddedPaths.Keys.Where(k => k.Hash == null).Select(k => k.GamePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 PSyncLastAppliedModPathsAt = DateTimeOffset.UtcNow;
+                // 1.15.6.427 (426 audit M-1): the file paths this apply set (swaps are game paths, not files), and the dirty counters
+                // taken before it, so a later light reapply can check they still exist and nothing was marked dirty since.
+                var appliedFileGamePaths = moddedPaths.Keys.Where(k => k.Hash != null).Select(k => k.GamePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                _psyncAppliedFiles = moddedPathsData.Where(kv => appliedFileGamePaths.Contains(kv.Key)).Select(kv => kv.Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                _psyncFilesTracker.MarkApplied(dataApplication.PSyncFilesSnap);
                 // 1.15.5.1704: find the .scd paths their applied .tmb/.pap/.avfx play (background), then refresh the mute redirects.
                 PSyncStartReferenceScan(snapshot, PSyncLastAppliedSwapPaths!);
             }
@@ -1487,7 +1692,7 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
 
         Logger.LogDebug("[{applicationId}] Application finished", applicationId);
 
-        OnForkDataApplied(applicationId, charaData, updatedData);
+        OnForkDataApplied(applicationId, charaData, updatedData, dataApplication.PSyncSoundOnlyFallback, dataApplication.PSyncSoundOnlyRemovalOnly);
 
         SetPairCharacterData(dataApplication.ReceivedData ?? charaData);
         ForkSetApplied(charaData, dataApplication.ReceivedData);
@@ -1673,6 +1878,15 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                                         Interlocked.Exchange(ref _psyncSoundOnlyMetaResent, 1);
                                         Logger.LogDebug("[{applicationId}] Sound-only change for {pair}: meta mod re-sent after the files mod", applicationId, Pair.PairUIDName);
                                     }
+                                    // 1.15.6.426 (PFAF-26): texture cap refresh: same re-send, so the gear slots Glamourer re-flags after
+                                    // this temp-mod change load the capped textures. No manipulation string: the caps show on the next load.
+                                    else if (ReapplyModeRule.ResendMetaForCapRefresh(objectKind == ObjectKind.Player, dataApplication.PSyncCapRefreshOnly,
+                                            updateModdedPaths, updateManip, string.IsNullOrEmpty(charaData.ManipulationData)))
+                                    {
+                                        _ipcManager.Penumbra.SetManipulationDataOnFramework(Logger, applicationId, penumbraCollection,
+                                            charaData.ManipulationData, Pair.UserData.UID);
+                                        Logger.LogDebug("[{applicationId}] Texture cap refresh for {pair}: meta mod re-sent after the files mod", applicationId, Pair.PairUIDName);
+                                    }
                                     penumbraApplied = true;
                                 }
 
@@ -1733,6 +1947,16 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
                                             break;
 
                                         case PlayerChanges.ForcedRedraw:
+                                            if (objectKind == ObjectKind.Player && dataApplication.PSyncSoundOnlyFallback is { } pendingFb)
+                                            {
+                                                if (!SoundOnlyVerifier.Shared.TryStartFallback(pendingFb) && pendingFb.IsCancelled)
+                                                {
+                                                    characterChanges.Remove(PlayerChanges.ForcedRedraw);
+                                                    Logger.LogInformation("[{applicationId}] Sound-only fallback redraw for {pair} cancelled before starting: expected .scd loaded late ({path})",
+                                                        applicationId, Pair.UserData.AliasOrUID, ApplyChangeSummary.TruncateGamePath(pendingFb.MatchedGamePath));
+                                                    break;
+                                                }
+                                            }
                                             if (objectKind == ObjectKind.Player)
                                             {
                                                 _charaHandler.IsRedrawingViaIpcRequest = true;
@@ -1949,18 +2173,26 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         await _dalamudUtil.ForkWaitForSkeletonReadyAsync(Pair.ContendId, 3000, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
-        _dalamudUtil.TryActOnFramework(Pair.ContendId, (player, playerAddress) =>
+        // 1.15.6.444 (Blocker 2): continuation after ConfigureAwait(false) runs on the ThreadPool; dispatch onto the
+        // framework thread before calling TryActOnFramework (which enforces EnsureIsOnFramework).
+        string? failure = null;
+        await _dalamudUtil.RunOnFrameworkThread(() =>
         {
-            if (doScale)
+            if (cancellationToken.IsCancellationRequested) return;
+            _dalamudUtil.TryActOnFramework(Pair.ContendId, (player, playerAddress) =>
             {
-                var id = _ipcManager.CustomizePlus.SetBodyScaleOnFramework(player.ObjectIndex, scale!);
-                if (id != null) _customizeIds[ObjectKind.Player] = id;
-            }
-            if (doHeels)
-            {
-                _ipcManager.Heels.SetOffsetForPlayerOnFramework(player.ObjectIndex, heels);
-            }
-        }, out var failure);
+                if (doScale)
+                {
+                    var id = _ipcManager.CustomizePlus.SetBodyScaleOnFramework(player.ObjectIndex, scale!);
+                    if (id != null) _customizeIds[ObjectKind.Player] = id;
+                }
+                if (doHeels)
+                {
+                    _ipcManager.Heels.SetOffsetForPlayerOnFramework(player.ObjectIndex, heels);
+                }
+            }, out failure);
+        }).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         Logger.LogDebug("[{applicationId}] Post-redraw C+/Heels reapply for {pair}: scale={scale} heels={heels} {failure}", applicationId, Pair.PairUIDName, doScale, doHeels, failure ?? string.Empty);
     }
     private async Task<string?> WaitForCharacterToDrawAsync(Guid applicationId, ObjectKind objectKind, CancellationToken linkedToken, GameObjectHandler? charaHandler = null)
@@ -2204,8 +2436,20 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
 
             foreach (var item in fileSwapList)
             {
+                // 1.15.6.444 (Blocker 5): validate swap paths unconditionally (even if EnableValidationChecks is off).
+                if (!ValidationUtils.IsValidFileSwapPath(item.FileSwapPath))
+                {
+                    Logger.LogWarning("[BASE-{appBase}] Skipping invalid file swap path {fileSwap} for {pair}", applicationBase, item.FileSwapPath, Pair.PairUIDName);
+                    continue;
+                }
+
                 foreach (var gamePath in item.GamePaths)
                 {
+                    if (!ValidationUtils.IsValidSwapGamePath(gamePath))
+                    {
+                        Logger.LogWarning("[BASE-{appBase}] Skipping file swap with invalid game path {path} for {pair}", applicationBase, gamePath, Pair.PairUIDName);
+                        continue;
+                    }
                     Logger.LogTrace("[BASE-{appBase}] Adding file swap for {path}: {fileSwap}", applicationBase, gamePath, item.FileSwapPath);
                     moddedDictionary[(gamePath, null)] = item.FileSwapPath;
                 }
@@ -2338,7 +2582,10 @@ public sealed partial class PairDataApplicationHandler : DisposableMediatorSubsc
         {
             Guid applicationId = Guid.NewGuid();
             _psyncDisposed = true; // 1.15.6.415 (414 audit L-2)
+            // 1.15.6.442: pair handler disposed (offline/removed/unload/disconnect); prune live texture-cap stats.
+            MareSynchronos.Services.TextureCap.TextureCapService.Instance?.OnPairUnloaded(Pair.UserData.UID);
             SoundOnlyVerifier.Shared.Supersede(Pair.ContendId); // 415 (L-2): end a sound-only wait so it cannot reapply after dispose
+            PSyncSupersedeSoundOnlyFallback();
             PSyncCancelAutoHeal(); // 1.15.6.215
             _dataApplicationCancellationTokenSource?.CancelDispose();
             _dataApplicationCancellationTokenSource = null;

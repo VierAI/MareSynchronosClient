@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using MareSynchronos.MareConfiguration.Configurations;
 using MareSynchronos.UI.ModernUi;
+using MareSynchronos.Services;
 using MareSynchronos.Services.Mediator;
 using System.Numerics;
 using MareSynchronos.MareConfiguration.Models;

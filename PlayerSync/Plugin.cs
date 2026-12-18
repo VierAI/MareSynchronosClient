@@ -79,6 +79,7 @@ public sealed class Plugin : IDalamudPlugin
 
         FileValidation.Initialize(pluginInterface);
         VierAIConfigStore.Initialize(pluginInterface.ConfigDirectory.FullName); // fork-only settings (vierai-config.json), before any shared config can be rewritten
+        MareSynchronos.PlayerData.Pairs.CacheTruncationCheck.InitializeMemo(pluginInterface.ConfigDirectory.FullName);
 
         _host = new HostBuilder()
         .UseContentRoot(pluginInterface.ConfigDirectory.FullName)
@@ -289,6 +290,7 @@ public sealed class Plugin : IDalamudPlugin
             collection.AddScoped<WindowMediatorSubscriberBase, PairAnalysisViewerUI>();
             collection.AddScoped<WindowMediatorSubscriberBase, NoiseMakersUi>();
             collection.AddScoped<WindowMediatorSubscriberBase, UsageUi>();
+            collection.AddScoped<WindowMediatorSubscriberBase, TextureCapStatsUi>(); // 1.15.6.442
             collection.AddScoped<WindowMediatorSubscriberBase, PairingRequestsUi>();
             // 1.15.5.1417: PairingRequestsNoticeUi (pair request pill) removed; PairingRequestsUi opens by itself.
             collection.AddScoped<WindowMediatorSubscriberBase, EditProfileUi>((s) => new EditProfileUi(s.GetRequiredService<ILogger<EditProfileUi>>(),
@@ -359,6 +361,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         _host.StopAsync().GetAwaiter().GetResult();
         _host.Dispose();
+        MareSynchronos.PlayerData.Pairs.CacheTruncationCheck.ShutdownMemo(); // 1.15.6.440: final flush + stop debounce timer
         MareSynchronos.Services.SoundChannelState.Detach();
         MareSynchronos.Services.ScdInfo.AttachGameData(null);
     }

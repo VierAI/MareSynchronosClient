@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Text;
 
 namespace PlayerSync.Validation;
@@ -77,6 +79,9 @@ public static class ValidationUtils
     /// <returns>The ID of the expansion, e.g. 0 for A Realm Reborn, 1 for Heavensward, etc.</returns>
     public static int ParseExpansionId(string gamePath)
     {
+        if (string.IsNullOrEmpty(gamePath))
+            return 0;
+
         int firstSlashIndex = gamePath.IndexOf('/');
         int secondSlashIndex = firstSlashIndex >= 0 ? gamePath.IndexOf('/', firstSlashIndex + 1) : -1;
 
@@ -102,8 +107,27 @@ public static class ValidationUtils
     /// <returns>Whether the given expansion is installed.</returns>
     public static bool IsExpansionInstalled(ulong installedExpansions, int index)
     {
+        if (index < 0 || index >= 64)
+            return false;
         return (installedExpansions & (1UL << index)) != 0;
     }
+
+    /// <summary>1.15.6.444 (Blocker 5): safe expansion name lookup that guards negative and out-of-range indices.</summary>
+    public static string FormatExpansionName(int expansionId, IReadOnlyList<string> expansionNames)
+    {
+        ArgumentNullException.ThrowIfNull(expansionNames);
+        return expansionId >= 0 && expansionId < expansionNames.Count
+            ? expansionNames[expansionId]
+            : expansionId.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>1.15.6.444 (Blocker 5): validates a file-swap target path (must be a safe relative game path with a valid extension).</summary>
+    public static bool IsValidFileSwapPath(string? path)
+        => !string.IsNullOrEmpty(path) && path.Contains('/') && IsPathParseable(path, validateExtension: true);
+
+    /// <summary>1.15.6.444 (Blocker 5): validates a file-swap source game path (must be a safe relative game path).</summary>
+    public static bool IsValidSwapGamePath(string? path)
+        => !string.IsNullOrEmpty(path) && path.Contains('/') && IsPathParseable(path, validateExtension: false);
 
     /// <summary>
     /// Determines whether the given string can be parsed by FFXIV as a game path without crashing.
@@ -116,7 +140,19 @@ public static class ValidationUtils
     /// <returns>True if the game should be able to parse the given string as a game path without crashing.</returns>
     public static bool IsPathParseable(string path, bool validateExtension)
     {
-        // Path must have only "a-zA-Z0-9_-. "
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
+        // 1.15.6.444 (Blocker 5): reject rooted, UNC, backslash, drive-letter, and traversal (".." / "." / empty) paths.
+        if (path[0] == '/' || path[0] == '\\' || Path.IsPathRooted(path) || path.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Path must have only "a-zA-Z0-9_-. /"
+        int segmentStart = 0;
         for (int i = 0; i < path.Length; i++)
         {
             var ch = path[i];
@@ -124,6 +160,20 @@ public static class ValidationUtils
             {
                 return false;
             }
+            if (ch == '/')
+            {
+                int segLen = i - segmentStart;
+                if (segLen == 0 || (segLen == 1 && path[segmentStart] == '.'))
+                {
+                    return false;
+                }
+                segmentStart = i + 1;
+            }
+        }
+        int lastSegLen = path.Length - segmentStart;
+        if (lastSegLen == 0 || (lastSegLen == 1 && path[segmentStart] == '.'))
+        {
+            return false;
         }
 
         // The game does a very abbreviated check to determine the category from the start of the path.

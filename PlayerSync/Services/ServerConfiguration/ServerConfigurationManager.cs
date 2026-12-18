@@ -234,7 +234,8 @@ public class ServerConfigurationManager
 
         if (!string.IsNullOrEmpty(auth.Single().UID) && !string.IsNullOrEmpty(currentServer.OAuthToken))
         {
-            _logger.LogTrace("GetOAuth2 accessed, returning {key} ({keyValue}) for {chara} on {world}", auth.Single().UID, string.Join("", currentServer.OAuthToken.Take(10)), charaName, worldId);
+            // 1.15.6.440 (P1): never log raw OAuth token prefix.
+            _logger.LogTrace("GetOAuth2 accessed, returning {key} ({keyValue}) for {chara} on {world}", auth.Single().UID, MareSynchronos.WebAPI.SignalR.TokenRedaction.Redact(currentServer.OAuthToken), charaName, worldId);
             return (currentServer.OAuthToken, auth.Single().UID!);
         }
 
@@ -293,7 +294,8 @@ public class ServerConfigurationManager
 
         if (currentServer.SecretKeys.TryGetValue(auth.Single().SecretKeyIdx, out var secretKey))
         {
-            _logger.LogTrace("GetSecretKey accessed, returning {key} ({keyValue}) for {chara} on {world}", secretKey.FriendlyName, string.Join("", secretKey.Key.Take(10)), charaName, worldId);
+            // 1.15.6.440 (P1): never log raw secret key prefix.
+            _logger.LogTrace("GetSecretKey accessed, returning {key} ({keyValue}) for {chara} on {world}", secretKey.FriendlyName, MareSynchronos.WebAPI.SignalR.TokenRedaction.Redact(secretKey.Key), charaName, worldId);
             return secretKey.Key;
         }
 
@@ -799,6 +801,12 @@ public class ServerConfigurationManager
             var oauthCheckUri = MareAuth.GetDiscordOAuthEndpointFullPath(new Uri(serverUri));
             var httpClient = _httpClientProvider.GetHttpClient();
             var response = await httpClient.GetFromJsonAsync<Uri?>(oauthCheckUri).ConfigureAwait(false);
+            if (response != null && !MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.TryValidateOAuthLinkUri(response, out var reason))
+            {
+                _logger.LogWarning("Rejected Discord OAuth URI {uri} from server: {reason}",
+                    MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(response), reason);
+                return null;
+            }
             return response;
         }
         catch (Exception ex)
@@ -810,8 +818,17 @@ public class ServerConfigurationManager
 
     public async Task<string?> GetDiscordOAuthToken(Uri discordAuthUri, string serverUri, CancellationToken token)
     {
+        // 1.15.6.444 (Blocker 6): only pass validated absolute https URIs to Util.OpenLink (UseShellExecute = true).
+        if (!MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.TryValidateOAuthLinkUri(discordAuthUri, out var reason))
+        {
+            _logger.LogWarning("Refusing to open invalid Discord OAuth URI {uri}: {reason}",
+                MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(discordAuthUri), reason);
+            return null;
+        }
+
         var sessionId = BitConverter.ToString(RandomNumberGenerator.GetBytes(64)).Replace("-", "").ToLower();
-        Util.OpenLink(discordAuthUri.ToString() + "?sessionId=" + sessionId);
+        var separator = string.IsNullOrEmpty(discordAuthUri.Query) ? "?" : "&";
+        Util.OpenLink(discordAuthUri.AbsoluteUri + separator + "sessionId=" + sessionId);
 
         string? discordToken = null;
         using CancellationTokenSource timeOutCts = new();

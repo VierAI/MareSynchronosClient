@@ -208,7 +208,15 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
             {
                 return;
             }
-            var poseJson = Encoding.UTF8.GetString(LZ4Wrapper.Unwrap(Convert.FromBase64String(pose.PoseData)));
+            // 1.15.6.440 (P3): cap decompressed pose JSON size before allocating.
+            byte[] poseBytes;
+            try { poseBytes = MareSynchronos.WebAPI.Files.SafeLz4.UnwrapBounded(Convert.FromBase64String(pose.PoseData), hardMaxBytes: MareSynchronos.WebAPI.Files.SafeLz4.MaxPoseDecompressedBytes); }
+            catch (MareSynchronos.WebAPI.Files.Lz4SizeLimitExceededException ex)
+            {
+                Logger.LogWarning("Rejected oversized pose LZ4 payload: {size} bytes exceeds limit {limit}", ex.DeclaredOrReadBytes, ex.MaxAllowedBytes);
+                return;
+            }
+            var poseJson = Encoding.UTF8.GetString(poseBytes);
             if (string.IsNullOrEmpty(poseJson))
             {
                 return;
@@ -232,7 +240,15 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
             {
                 return;
             }
-            var poseJson = Encoding.UTF8.GetString(LZ4Wrapper.Unwrap(Convert.FromBase64String(pose.PoseData)));
+            // 1.15.6.440 (P3): cap decompressed pose JSON size before allocating.
+            byte[] poseBytes;
+            try { poseBytes = MareSynchronos.WebAPI.Files.SafeLz4.UnwrapBounded(Convert.FromBase64String(pose.PoseData), hardMaxBytes: MareSynchronos.WebAPI.Files.SafeLz4.MaxPoseDecompressedBytes); }
+            catch (MareSynchronos.WebAPI.Files.Lz4SizeLimitExceededException ex)
+            {
+                Logger.LogWarning("Rejected oversized pose LZ4 payload: {size} bytes exceeds limit {limit}", ex.DeclaredOrReadBytes, ex.MaxAllowedBytes);
+                return;
+            }
+            var poseJson = Encoding.UTF8.GetString(poseBytes);
             await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
                 var actor = _dalamudUtilService.GetGposeTargetOnFramework();
@@ -529,6 +545,12 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
 
                 foreach (var entry in charaFile.CharaFileData.FileSwaps.SelectMany(k => k.GamePaths, (k, p) => new KeyValuePair<string, string>(p, k.FileSwapPath)))
                 {
+                    if (!PlayerSync.Validation.ValidationUtils.IsValidFileSwapPath(entry.Value)
+                        || !PlayerSync.Validation.ValidationUtils.IsValidSwapGamePath(entry.Key))
+                    {
+                        Logger.LogWarning("Skipping invalid MCDF file swap {gamePath} => {fileSwap}", entry.Key, entry.Value);
+                        continue;
+                    }
                     extractedFiles[entry.Key] = entry.Value;
                 }
 
@@ -839,8 +861,21 @@ public sealed partial class CharaDataManager : DisposableMediatorSubscriberBase
     {
         return Task.Run(async () =>
         {
-            string? poseJson = string.IsNullOrEmpty(value.PoseData) ? null
-                : Encoding.UTF8.GetString(LZ4Wrapper.Unwrap(Convert.FromBase64String(value.PoseData)));
+            // 1.15.6.440 (P3): cap decompressed pose JSON size before allocating.
+            string? poseJson = null;
+            if (!string.IsNullOrEmpty(value.PoseData))
+            {
+                try
+                {
+                    var poseBytes = MareSynchronos.WebAPI.Files.SafeLz4.UnwrapBounded(Convert.FromBase64String(value.PoseData), hardMaxBytes: MareSynchronos.WebAPI.Files.SafeLz4.MaxPoseDecompressedBytes);
+                    poseJson = Encoding.UTF8.GetString(poseBytes);
+                }
+                catch (MareSynchronos.WebAPI.Files.Lz4SizeLimitExceededException ex)
+                {
+                    Logger.LogWarning("Rejected oversized pose LZ4 payload: {size} bytes exceeds limit {limit}", ex.DeclaredOrReadBytes, ex.MaxAllowedBytes);
+                    return;
+                }
+            }
             await _dalamudUtilService.RunOnFrameworkThread(() =>
             {
                 if (!_dalamudUtilService.IsInGpose)

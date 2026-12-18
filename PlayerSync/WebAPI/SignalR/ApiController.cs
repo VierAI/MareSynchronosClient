@@ -543,6 +543,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IM
         }
 
         var perm = request.Permissions ?? pair.UserPair!.OwnPermissions;
+        // 1.15.6.435: height auto-pause is again a normal two-way server permission pause (the 429-434 whitelist override is removed).
         perm.SetPaused(paused: true);
         KeepAutoMute(uid, ref perm); // 1.15.6.209
         // Sticky permissions preserve the pause across Syncshell permission changes.
@@ -582,10 +583,14 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IM
 
     /// <summary>1.15.6.209 (audit N7): a pause/unpause is built from the local permissions, which still read "unmuted" while a
     /// blacklist auto-mute waits for its server echo. Sending that would undo the auto-mute and its echo would look like a
-    /// manual unmute. Keep sounds disabled for a pair the auto-mute is holding.</summary>
+    /// manual unmute. Keep sounds disabled for a pair the auto-mute is holding.
+    /// 1.15.6.440 (V2): only active when whole-player auto-mute is enabled.</summary>
     private static void KeepAutoMute(string uid, ref UserPermissions perm)
     {
-        if (MareSynchronos.UI.Components.NoiseAutoMute.IsTracked(uid)) perm.SetDisableSounds(true);
+        var cfg = MareSynchronos.Services.VierAIConfigStore.Current;
+        if (MareSynchronos.Services.NoiseBlacklistPolicy.ShouldMutePlayerOnBlacklisted(cfg.NoisesAutoMuteBlacklisted, cfg.NoisesMutePlayerOnBlacklisted)
+            && MareSynchronos.UI.Components.NoiseAutoMute.IsTracked(uid))
+            perm.SetDisableSounds(true);
     }
 
     public async Task UnPauseAsync(UserData userData, bool notification = false)

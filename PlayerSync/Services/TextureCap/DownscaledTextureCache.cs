@@ -85,6 +85,7 @@ public sealed class DownscaledTextureCache
                 try { File.Delete(path); removed++; } catch { /* in use; next start */ }
             }
             _sizes.Clear();
+            if (removed > 0) MareSynchronos.PlayerData.Pairs.FilesDirtyTracker.BumpGlobal(); // 1.15.6.427 (426 audit M-1)
             return removed;
         }
         catch
@@ -118,7 +119,12 @@ public sealed class DownscaledTextureCache
         {
             if (Directory.Exists(Folder))
                 foreach (var f in Directory.EnumerateFiles(Folder))
+                {
+                    // 1.15.6.426: only the copies; the decision store and the savings totals (.json) stay
+                    if (!f.EndsWith(".tex", StringComparison.OrdinalIgnoreCase) && !f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) continue;
                     try { File.Delete(f); } catch { /* in use; next clear */ }
+                }
+            MareSynchronos.PlayerData.Pairs.FilesDirtyTracker.BumpGlobal(); // 1.15.6.427 (426 audit M-1)
         }
         catch
         {

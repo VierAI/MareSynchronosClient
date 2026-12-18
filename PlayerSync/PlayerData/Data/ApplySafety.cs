@@ -249,10 +249,10 @@ internal enum EmoteRestartKind
 /// <summary>1.15.6.411 (PFAF-12): the one decision the apply handler uses, so the tests cover it.</summary>
 internal static class EmoteRestartPolicy
 {
-    public static EmoteRestartKind Decide(bool redrawn, bool userReapply, bool soundRestore, bool soundOnlyNoRedraw, bool dataHasSound)
+    public static EmoteRestartKind Decide(bool redrawn, bool userReapply, bool soundRestore, bool soundOnlyNoRedraw, bool dataHasSound, bool soundOnlyFallbackRedraw = false)
     {
         if (!dataHasSound) return EmoteRestartKind.None;
-        if (userReapply || soundRestore || soundOnlyNoRedraw) return EmoteRestartKind.FullRestart;
+        if (userReapply || soundRestore || soundOnlyNoRedraw || soundOnlyFallbackRedraw) return EmoteRestartKind.FullRestart;
         return redrawn ? EmoteRestartKind.Replay : EmoteRestartKind.None;
     }
 
@@ -273,6 +273,112 @@ internal static class CacheTruncationCheck
     // 1.15.6.411 (410 L3): a file state (path, length, write time) that passed the check is not opened again.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, long Ticks)> OkStates = new(StringComparer.OrdinalIgnoreCase);
     private static long _reads;
+    public const string MemoFileName = "cache-ok-memo.txt";
+    // 1.15.6.440: rewrite cache-ok-memo.txt at most once every 45 s (plus on shutdown/dispose), only when changed.
+    public const long MemoSaveIntervalMs = 45_000;
+    private static string _memoPath = string.Empty;
+    private static readonly object MemoLock = new();
+    private static Timer? _memoTimer;
+    internal static Func<long> MemoClockMs = () => Environment.TickCount64;
+    private static long _memoWrites;
+
+    /// <summary>1.15.6.434: load the verified-OK memo from the config directory so a plugin reload does not re-open every cache file.</summary>
+    public static void InitializeMemo(string configDirectory)
+    {
+        lock (MemoLock)
+        {
+            _memoTimer?.Dispose();
+            _memoTimer = null;
+            Interlocked.Exchange(ref _lastMemoWrite, 0);
+            Interlocked.Exchange(ref _memoDirty, 0);
+            _memoPath = string.IsNullOrEmpty(configDirectory) ? string.Empty : Path.Combine(configDirectory, MemoFileName);
+            if (!string.IsNullOrEmpty(_memoPath))
+            {
+                if (File.Exists(_memoPath))
+                {
+                    try
+                    {
+                        foreach (var line in File.ReadAllLines(_memoPath))
+                        {
+                            var parts = line.Split('\t');
+                            if (parts.Length != 3) continue;
+                            if (long.TryParse(parts[1], out var len) && long.TryParse(parts[2], out var ticks))
+                                OkStates[parts[0]] = (len, ticks);
+                        }
+                    }
+                    catch { }
+                }
+                _memoTimer = new Timer(_ => FlushMemoIfDue(), null, TimeSpan.FromMilliseconds(MemoSaveIntervalMs), TimeSpan.FromMilliseconds(MemoSaveIntervalMs));
+            }
+        }
+    }
+
+    private static long _lastMemoWrite;
+    private static int _memoDirty;
+
+    /// <summary>1.15.6.440: how many times cache-ok-memo.txt was actually written (tests).</summary>
+    internal static long MemoWrites => Interlocked.Read(ref _memoWrites);
+
+    /// <summary>1.15.6.440: write the verified-OK memo now if changed (tests and shutdown). <see cref="PersistMemo"/> debounces in-game writes to 45 s.</summary>
+    public static void FlushMemo()
+    {
+        if (Interlocked.Exchange(ref _memoDirty, 0) == 0) return;
+        Interlocked.Exchange(ref _lastMemoWrite, MemoClockMs());
+        WriteMemo();
+    }
+
+    /// <summary>1.15.6.440: flush pending changes and stop the periodic timer on plugin shutdown/dispose.</summary>
+    public static void ShutdownMemo()
+    {
+        lock (MemoLock)
+        {
+            _memoTimer?.Dispose();
+            _memoTimer = null;
+        }
+        FlushMemo();
+    }
+
+    /// <summary>1.15.6.440: periodic timer callback; writes only when dirty and at least MemoSaveIntervalMs passed.</summary>
+    internal static void FlushMemoIfDue()
+    {
+        if (Volatile.Read(ref _memoDirty) == 0) return;
+        var now = MemoClockMs();
+        var last = Interlocked.Read(ref _lastMemoWrite);
+        if (last != 0 && now - last < MemoSaveIntervalMs) return;
+        if (Interlocked.Exchange(ref _memoDirty, 0) == 0) return;
+        Interlocked.Exchange(ref _lastMemoWrite, now);
+        WriteMemo();
+    }
+
+    private static void PersistMemo()
+    {
+        Interlocked.Exchange(ref _memoDirty, 1);
+        var now = MemoClockMs();
+        var last = Interlocked.Read(ref _lastMemoWrite);
+        if (last != 0 && now - last < MemoSaveIntervalMs) return;
+        if (Interlocked.Exchange(ref _memoDirty, 0) == 0) return;
+        Interlocked.Exchange(ref _lastMemoWrite, now);
+        WriteMemo();
+    }
+
+    private static void WriteMemo()
+    {
+        lock (MemoLock)
+        {
+            if (string.IsNullOrEmpty(_memoPath)) return;
+            try
+            {
+                var dir = Path.GetDirectoryName(_memoPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var tmp = _memoPath + ".tmp";
+                var lines = OkStates.Select(kv => kv.Key + "\t" + kv.Value.Length + "\t" + kv.Value.Ticks);
+                File.WriteAllLines(tmp, lines);
+                File.Move(tmp, _memoPath, true);
+                Interlocked.Increment(ref _memoWrites);
+            }
+            catch { }
+        }
+    }
 
     /// <summary>How many times a file was really opened by <see cref="LooksTruncatedMemoized"/> (tests).</summary>
     public static long Reads => Interlocked.Read(ref _reads);
@@ -296,7 +402,11 @@ internal static class CacheTruncationCheck
         if (OkStates.TryGetValue(path, out var seen) && seen == (length, ticks)) return false;
         Interlocked.Increment(ref _reads);
         var truncated = LooksTruncated(path);
-        if (!truncated) OkStates[path] = (length, ticks);
+        if (!truncated)
+        {
+            OkStates[path] = (length, ticks);
+            PersistMemo();
+        }
         return truncated;
     }
 
@@ -343,14 +453,55 @@ internal static class CacheTruncationCheck
         int width = BitConverter.ToUInt16(b, 8), height = BitConverter.ToUInt16(b, 10);
         var mips = b[14] & 0x7F;
         if (mips < 1 || mips > 13) return false;
+        // 1.15.6.434: many official .tex files store *virtual* mip offsets (often header + uncompressed RGBA size),
+        // while the file itself is tightly packed compressed data starting at the 80-byte header. Using those offsets
+        // as file positions flagged healthy files (size == expected) as truncated and re-downloaded them.
+        // Compare the packed compressed size to the file length instead. Tiny tail mips are still ignored.
+        long packed = TexMipTrimmer.HeaderSize;
         for (var i = 0; i < mips; i++)
         {
-            long offset = BitConverter.ToUInt32(b, 28 + i * 4);
-            if (offset < TexMipTrimmer.HeaderSize) return false; // not a layout this check understands
             var size = TexMipTrimmer.MipSize(format, Math.Max(1, width >> i), Math.Max(1, height >> i));
-            if (size < MinCheckedMipBytes) continue;
-            if (offset + size > length) return true;
+            if (size < 0) return false; // format not understood: do not evict
+            if (size >= MinCheckedMipBytes && packed + size > length) return true;
+            packed += size;
         }
         return false;
+    }
+}
+
+/// <summary>
+/// 1.15.6.444 (Blocker 4): tracks per-run apply ownership and safe post-apply delay cleanup so cancellation,
+/// disposal, or a null CTS can never skip removing a pair from running apply tasks or remove a newer run.
+/// </summary>
+internal static class ApplyTaskCleanup
+{
+    public static bool TryRemoveRun<TKey>(Dictionary<TKey, long> runningTasks, TKey key, long runId) where TKey : notnull
+    {
+        if (runningTasks.TryGetValue(key, out var activeRunId) && activeRunId == runId)
+        {
+            return runningTasks.Remove(key);
+        }
+
+        return false;
+    }
+
+    public static async Task SafePostApplyDelayAsync(int delayMs, CancellationTokenSource? cts)
+    {
+        if (cts == null || delayMs <= 0) return;
+
+        try
+        {
+            var token = cts.Token;
+            if (token.IsCancellationRequested) return;
+            await Task.Delay(delayMs, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Pipeline cancelled during disconnect/zone/shutdown; never throw from finally.
+        }
+        catch (ObjectDisposedException)
+        {
+            // CTS disposed concurrently; never throw from finally.
+        }
     }
 }

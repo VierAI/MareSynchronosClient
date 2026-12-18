@@ -69,6 +69,12 @@ public sealed class CharaDataFileHandler : IDisposable
 
         foreach (var swap in charaDataDownloadDto.FileSwaps)
         {
+            if (!PlayerSync.Validation.ValidationUtils.IsValidFileSwapPath(swap.HashOrFileSwap)
+                || !PlayerSync.Validation.ValidationUtils.IsValidSwapGamePath(swap.GamePath))
+            {
+                _logger.LogWarning("Skipping invalid CharaData file swap {gamePath} => {fileSwap}", swap.GamePath, swap.HashOrFileSwap);
+                continue;
+            }
             modPaths[swap.GamePath] = swap.HashOrFileSwap;
         }
     }
@@ -134,7 +140,9 @@ public sealed class CharaDataFileHandler : IDisposable
         {
             using var unwrapped = File.OpenRead(filePath);
             using var lz4Stream = new LZ4Stream(unwrapped, LZ4StreamMode.Decompress, LZ4StreamFlags.HighCompression);
-            using var reader = new BinaryReader(lz4Stream);
+            // 1.15.6.440 (P3): cap decompressed MCDF header bytes so a crafted file cannot exhaust memory.
+            using var boundedStream = new BoundedReadStream(lz4Stream, SafeLz4.MaxMcdfHeaderBytes, leaveOpen: true);
+            using var reader = new BinaryReader(boundedStream);
             var loadedCharaFile = MareCharaFileHeader.FromBinaryReader(filePath, reader);
 
             _logger.LogInformation("Read PlayerSync Chara File");
@@ -182,16 +190,24 @@ public sealed class CharaDataFileHandler : IDisposable
         if (charaFileHeader == null) return [];
 
         using var lz4Stream = new LZ4Stream(File.OpenRead(charaFileHeader.FilePath), LZ4StreamMode.Decompress, LZ4StreamFlags.HighCompression);
-        using var reader = new BinaryReader(lz4Stream);
+        // 1.15.6.440 (P3): cap total MCDF decompressed bytes and per-entry length before allocation.
+        var maxTotal = expectedLength > 0 ? Math.Min(expectedLength + SafeLz4.MaxMcdfHeaderBytes, SafeLz4.MaxMcdfTotalBytes) : SafeLz4.MaxMcdfTotalBytes;
+        using var boundedStream = new BoundedReadStream(lz4Stream, maxTotal, leaveOpen: true);
+        using var reader = new BinaryReader(boundedStream);
         MareCharaFileHeader.AdvanceReaderToData(reader);
 
         long totalRead = 0;
         Dictionary<string, string> gamePathToFilePath = new(StringComparer.Ordinal);
         foreach (var fileData in charaFileHeader.CharaFileData.Files)
         {
+            var length = fileData.Length;
+            if (length <= 0 || length > SafeLz4.HardMaxDecompressedBytes || totalRead + length > SafeLz4.MaxMcdfTotalBytes)
+            {
+                _logger.LogWarning("Rejected MCDF entry with invalid or oversized length {length} (total {total})", length, totalRead);
+                throw new Lz4SizeLimitExceededException(length, SafeLz4.HardMaxDecompressedBytes);
+            }
             var fileName = Path.Combine(_fileCacheManager.CacheFolder, "mare_" + _globalFileCounter++ + ".tmp");
             extractedFiles.Add(fileName);
-            var length = fileData.Length;
             var bufferSize = length;
             using var fs = File.OpenWrite(fileName);
             using var wr = new BinaryWriter(fs);

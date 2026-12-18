@@ -97,22 +97,45 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
                 Icon = FontAwesomeIcon.Filter,
                 Click = (_) => _openFilter = true,
                 IconOffset = new(2, 1),
-                ShowTooltip = () => ImGui.SetTooltip("Noises filter: whitelist (green) and blacklist (red) words, auto-mute"),
+                ShowTooltip = () => ImGui.SetTooltip("Noises filter: whitelist (green) and blacklist (red) words, sound blocking"),
             },
         ];
         Mediator.Subscribe<PairSoundLoadedMessage>(this, OnPairSoundLoaded);
         Mediator.Subscribe<PairMutedSoundPlayedMessage>(this, OnMutedPairSoundPlayed); // 1.15.6.204
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) => CheckAutoMuteLifts()); // 1.15.6.205 (runs while the window is closed too)
         Mediator.Subscribe<NoiseMakersSettingChangedMessage>(this, (_) => IsOpen = _configService.Current.ShowNoiseMakersWindow);
+        NoiseFilter.Changed += OnNoiseFilterChanged; // 1.15.6.425: a list edit silences players at once
     }
 
-    /// <summary>1.15.6.203: auto-mute a player when a blacklisted sound loads for them (option, off by default).
+    /// <summary>1.15.6.425: a Noises list was edited (on the framework thread, from the editor): apply it now instead of on the
+    /// next once-a-second check, so a newly blacklisted sound that is playing stops right away.</summary>
+    private void OnNoiseFilterChanged(bool whitelist)
+    {
+        try
+        {
+            RefreshBlacklistSilencing();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Noises: applying a list edit failed; the periodic check retries");
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        NoiseFilter.Changed -= OnNoiseFilterChanged;
+        base.Dispose(disposing);
+    }
+
+    /// <summary>1.15.6.203: auto-mute a player when a blacklisted sound loads for them (opt-in, off by default).
     /// 1.15.6.205: tracked so the mute lifts after the sound goes quiet; a banned sound after a lift mutes them again.
+    /// 1.15.6.440 (V2): requires both NoisesAutoMuteBlacklisted (sound removal) and NoisesMutePlayerOnBlacklisted (opt-in whole-player mute).
     /// A pair already muted (by you) is left alone and not tracked; a pair whose mute you changed by hand this session is
     /// not auto-muted again until the plugin reloads.</summary>
     private void OnPairSoundLoaded(PairSoundLoadedMessage msg)
     {
-        if (!MareSynchronos.Services.VierAIConfigStore.Current.NoisesAutoMuteBlacklisted || msg.Restored) return; // 1.15.6.206: not for an unmute restore
+        var cfg = MareSynchronos.Services.VierAIConfigStore.Current;
+        if (!NoiseBlacklistPolicy.ShouldMutePlayerOnBlacklisted(cfg.NoisesAutoMuteBlacklisted, cfg.NoisesMutePlayerOnBlacklisted) || msg.Restored) return; // 1.15.6.206: not for an unmute restore
         var pair = msg.Pair;
         if (pair.UserPair == null || pair.IsPaused) return;
         if (NoiseFilter.Match(msg.GamePath) != NoiseFilterMatch.Blacklist) return;
@@ -158,6 +181,7 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
 
     private string? _blacklistSignature;
     private string? _whitelistSignature; // 1.15.6.210
+    private StrippedSounds.FilterState? _lastFilterState; // 1.15.6.425: the filter the last blacklist pass ran with
 
     /// <summary>1.15.6.206: the blacklist or the auto-mute option changed: re-apply every pair's per-path silencing (cheap when
     /// nothing changed for a pair, see PSyncUpdateMuteRedirects).</summary>
@@ -172,6 +196,11 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
         {
             var firstWhite = _whitelistSignature == null;
             _whitelistSignature = white;
+            // 1.15.6.426 (425 audit I-4): a whitelist edit can newly block a sound too (a word that kept a blacklisted sound is
+            // removed). Same check as for a blacklist edit, and the filter state is kept current for the next edit.
+            var whiteState = new StrippedSounds.FilterState(cfg.NoisesAutoMuteBlacklisted, NoiseFilter.WhitelistWords(), NoiseFilter.BlacklistWords());
+            var whiteBefore = _lastFilterState;
+            _lastFilterState = whiteState;
             if (!firstWhite)
             {
                 _redirectRetry.Clear();
@@ -179,6 +208,16 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
                 {
                     if (pair.UserPair == null) continue;
                     ApplyRedirects(pair, now);
+                    var newlyByWhite = whiteBefore == null || pair.IsPaused || !pair.IsVisible || !pair.PSyncBlacklistStripIsActive()
+                        ? []
+                        : StrippedSounds.NewlyBlocked(pair.PSyncSoundPathsForBlacklist(), whiteBefore.Value, whiteState);
+                    if (newlyByWhite.Count > 0)
+                    {
+                        _logger.LogInformation("Noises: whitelist edit blocks {count} sound(s) of {pair} (e.g. {path}): re-applying with a redraw now",
+                            newlyByWhite.Count, pair.UserData.AliasOrUID, Path.GetFileName(newlyByWhite[0]));
+                        pair.PSyncSilenceBlacklistedNow();
+                        continue;
+                    }
                     if (!pair.IsPaused && pair.UserPair.OwnPermissions.IsDisableSounds() && !pair.UserPair.OtherPermissions.IsDisableSounds())
                     {
                         _logger.LogDebug("Noises: whitelist changed, re-applying muted {pair}", pair.UserData.AliasOrUID);
@@ -197,12 +236,30 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
             var first = _blacklistSignature == null;
             _blacklistSignature = sig;
             _redirectRetry.Clear(); // a filter change resets every backoff
+            var state = new StrippedSounds.FilterState(cfg.NoisesAutoMuteBlacklisted, NoiseFilter.WhitelistWords(), NoiseFilter.BlacklistWords());
+            var before = _lastFilterState;
+            _lastFilterState = state;
             if (first && !cfg.NoisesAutoMuteBlacklisted) return; // nothing to undo at startup
             foreach (var pair in _pairManager.GetAllPairs())
             {
                 ApplyRedirects(pair, now);
-                // 1.15.6.217: blacklisted sounds are also stripped at apply; re-apply visible pairs whose stripped set changed.
-                if (!first && pair.UserPair != null && !pair.IsPaused && pair.IsVisible && pair.PSyncBlacklistStripOutdated())
+                if (first || pair.UserPair == null || pair.IsPaused || !pair.IsVisible) continue;
+                // 1.15.6.425 (t942): a newly blacklisted sound may be playing now. The strip and the redirect only affect the next load,
+                // so a loop kept playing. Silence those players at once: forced reapply ending in a redraw. (The auto-mute of the whole
+                // player is not triggered: a blocked sound cannot play, 424 L-1 unchanged.)
+                var newly = before == null || !pair.PSyncBlacklistStripIsActive()
+                    ? []
+                    : StrippedSounds.NewlyBlocked(pair.PSyncSoundPathsForBlacklist(), before.Value, state);
+                if (newly.Count > 0)
+                {
+                    _logger.LogInformation("Noises: blacklist edit blocks {count} sound(s) of {pair} (e.g. {path}): re-applying with a redraw now",
+                        newly.Count, pair.UserData.AliasOrUID, Path.GetFileName(newly[0]));
+                    pair.PSyncSilenceBlacklistedNow();
+                    continue;
+                }
+                // 1.15.6.217: blacklisted sounds are also stripped at apply; re-apply visible pairs whose stripped set changed
+                // (a word removed: the sound comes back on this reapply).
+                if (pair.PSyncBlacklistStripOutdated())
                 {
                     _logger.LogDebug("Noises: blacklist or auto-mute changed, re-applying {pair}", pair.UserData.AliasOrUID);
                     pair.ReapplyCachedData();
@@ -247,9 +304,12 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
         var uid = pair.UserData.UID;
         var now = DateTimeOffset.UtcNow;
         var match = NoiseFilter.Match(msg.GamePath);
-        // 1.15.6.205: a banned request from an auto-muted pair restarts its quiet timer (whatever the unmute option says).
-        if (match == NoiseFilterMatch.Blacklist) NoiseAutoMute.BannedSeen(uid, now);
-        if (!MareSynchronos.Services.VierAIConfigStore.Current.NoisesAutoUnmuteWhitelisted) return;
+        var cfg = MareSynchronos.Services.VierAIConfigStore.Current;
+        // 1.15.6.205: a banned request from an auto-muted pair restarts its quiet timer while whole-player auto-mute is enabled.
+        if (match == NoiseFilterMatch.Blacklist
+            && NoiseBlacklistPolicy.ShouldMutePlayerOnBlacklisted(cfg.NoisesAutoMuteBlacklisted, cfg.NoisesMutePlayerOnBlacklisted))
+            NoiseAutoMute.BannedSeen(uid, now);
+        if (!cfg.NoisesAutoUnmuteWhitelisted) return;
         if (match == NoiseFilterMatch.Blacklist) { _mutedBlacklistSeen[uid] = now; return; }
         if (match != NoiseFilterMatch.Whitelist) return;
         if (NoiseAutoMute.IsTracked(uid))
@@ -338,9 +398,29 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
     private readonly List<string> _scratchRemove = new();
     private readonly List<Pair> _drawRows = new();
 
+    private readonly HashSet<string> _blockedRows = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _blockedSeen = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _blockedSince = new(StringComparer.Ordinal);
+
+    /// <summary>1.15.6.424: the row's recent sounds (newest, plus any loaded in the current sound state) are all removed from the
+    /// pair's applied data by the blacklist auto-mute, so nothing is playing any more.</summary>
+    private bool IsBlockedRow(Pair pair, DateTimeOffset now)
+    {
+        var signature = pair.PSyncAppliedStripSignature;
+        if (string.IsNullOrEmpty(signature)) return false;
+        var recent = _tracker.GetRecentSounds(pair);
+        if (recent.Count == 0) return false;
+        var list = new List<(string GamePath, DateTimeOffset At)>(recent.Count);
+        foreach (var s in recent) list.Add((s.GamePath, s.At));
+        var flagged = StrippedSounds.FlaggedPaths(list, pair.SoundStateSince, now, SoundActivity.LoopStartGraceSeconds + 1, 10);
+        return StrippedSounds.AllStripped(flagged, signature);
+    }
+
     private List<Pair> CollectRows(DateTimeOffset now)
     {
         var rows = new List<Pair>();
+        _blockedRows.Clear();
+        _blockedSeen.Clear();
         // Fork perf: one visible-pairs list per collection (was three) and reused scratch collections below.
         var visiblePairs = _pairManager.GetVisiblePairs();
 
@@ -355,8 +435,17 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
             var last = pair.SoundStateSince;
             var hasDismissal = _dismissed.TryGetValue(uid, out var dismissedAt);
             if (hasDismissal && last != null && last.Value <= dismissedAt && pair.SoundState != SoundState.Active) continue;
+            // 1.15.6.424: every sound this row flagged is now stripped by the blacklist: shown as blocked (dimmed), then dropped.
+            if (IsBlockedRow(pair, now))
+            {
+                _blockedSeen.Add(uid);
+                if (!_blockedSince.TryGetValue(uid, out var blockedSince)) _blockedSince[uid] = blockedSince = now;
+                if (StrippedSounds.ShouldDrop(blockedSince, now)) continue;
+                _blockedRows.Add(uid);
+            }
             rows.Add(pair);
         }
+        StrippedSounds.PruneUnseen(_blockedSince, _blockedSeen, _scratchRemove); // 1.15.6.425: pure, tested
 
         // Dismissals stay keyed by UID across unload/reload so a dismissed muted row doesn't pop back until a
         // newer sound loads; they are forgotten once older than the fade (by then the row would be gone anyway).
@@ -437,13 +526,22 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
 
         ImGui.SameLine();
         ImGui.AlignTextToFramePadding();
-        var (shownName, truncated) = NoiseNameFit.Fit(RowName(pair, muted), NoiseNameFit.NameWidth());
-        var glow = NoiseGlow.ColorFor(pair, _tracker, now); // 1706
+        var blocked = _blockedRows.Contains(uid); // 1.15.6.424: sound removed by the blacklist: no red glow, dimmed name, "(blocked)"
+        var (shownName, truncated) = NoiseNameFit.Fit(RowName(pair, muted), NoiseNameFit.NameWidth() - (blocked ? ImGui.CalcTextSize(" (blocked)").X : 0f));
+        var glow = blocked ? null : NoiseGlow.ColorFor(pair, _tracker, now); // 1706
         if (glow != null) NoiseGlow.Draw(ImGui.GetCursorScreenPos() + new Vector2(0, ImGui.GetStyle().FramePadding.Y), shownName, glow.Value);
-        ImGui.TextUnformatted(shownName);
+        if (blocked)
+        {
+            var dim = ImGui.GetStyle().Colors[(int)ImGuiCol.Text];
+            using (ImRaii.PushColor(ImGuiCol.Text, new Vector4(dim.X, dim.Y, dim.Z, dim.W * 0.5f)))
+                ImGui.TextUnformatted(shownName + " (blocked)");
+        }
+        else ImGui.TextUnformatted(shownName);
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip(truncated ? RowName(pair, muted) + "\n" + BuildSoundsTooltip(pair, now) : BuildSoundsTooltip(pair, now));
+            var sounds = BuildSoundsTooltip(pair, now);
+            if (blocked) sounds = StrippedSounds.BlockedTitle + "\n" + StrippedSounds.BlockedDetail + "\n\n" + sounds;
+            ImGui.SetTooltip(truncated ? RowName(pair, muted) + "\n" + sounds : sounds);
         }
 
         // Mute / unmute, pause (shared with the Noises folder in the main window).
@@ -487,8 +585,8 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
             switch (NoiseFilter.Match(gamePath)) // 1.15.6.203
             {
                 case NoiseFilterMatch.Whitelist: sb.Append(" (whitelist)"); break;
-                case NoiseFilterMatch.Blacklist: // 1.15.6.217: say when the blacklist only highlights
-                    sb.Append(MareSynchronos.Services.VierAIConfigStore.Current.NoisesAutoMuteBlacklisted ? " (blacklist)" : " (blacklist, highlight only, auto-mute off)");
+                case NoiseFilterMatch.Blacklist: // 1.15.6.217; 1.15.6.440 (V2): say when blacklisted sound removal is off
+                    sb.Append(MareSynchronos.Services.VierAIConfigStore.Current.NoisesAutoMuteBlacklisted ? " (blacklist)" : " (blacklist, highlight only, sound removal off)");
                     anyBlacklistedHighlightOnly |= !MareSynchronos.Services.VierAIConfigStore.Current.NoisesAutoMuteBlacklisted;
                     break;
             }
@@ -496,7 +594,7 @@ internal class NoiseMakersUi : WindowMediatorSubscriberBase
             else sb.Append(" (").Append(UiSharedService.ApproxElapsedTimeToString(now - at)).Append(" ago)");
         }
         if (anyBlacklistedHighlightOnly)
-            sb.Append("\n\nBlacklisted sounds still play: auto-mute is off. Turn it on with the \"Turn on auto-mute\" button in the Noises filter (funnel button).");
+            sb.Append("\n\nBlacklisted sounds still play: \"Remove blacklisted sounds\" is off. Turn it back on in the Noises filter (funnel button).");
         return sb.ToString();
     }
 }

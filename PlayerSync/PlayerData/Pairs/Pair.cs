@@ -10,6 +10,7 @@ using MareSynchronos.Services.Mediator;
 using MareSynchronos.Services.ServerConfiguration;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 
 namespace MareSynchronos.PlayerData.Pairs;
 
@@ -50,6 +51,7 @@ public class Pair
     public bool IsPaired => IndividualPairStatus == IndividualPairStatus.Bidirectional || UserPair.Groups.Any();
     public bool IsZoneSyncOnlyPair => IndividualPairStatus != IndividualPairStatus.Bidirectional && UserPair.Groups.All(g => g.StartsWith(Constants.GroupZoneSyncPrefix));
     public bool IsPaused => UserPair.OwnPermissions.IsPaused();
+
     public bool IsVisible => CachedPlayer?.IsVisible ?? false;
     public bool CanApplyModdedData => HasCachedPlayer && HasDataHandler && IsVisible && IsModelReady && !HasDataApplicationTaskRunning &&
         DateTimeOffset.UtcNow - LastDataApplicationTime > TimeSpan.FromMilliseconds(250) && !MareSynchronos.Services.PSyncCrowd.HoldsApply(this);
@@ -69,6 +71,12 @@ public class Pair
     // 1.15.5.1704: non-own sounds (PSyncForeignSounds)
     public IReadOnlySet<string>? PSyncReferencedScdPaths => DataHandler?.PSyncReferencedScdPaths;
     public IReadOnlySet<string>? PSyncReceivedScdPaths => DataHandler?.PSyncReceivedScdPaths; // 1.15.6.204
+    /// <summary>1.15.6.424: the last data this player sent holds a sound on the Noises whitelist (for the download priority option).</summary>
+    public bool PSyncHasWhitelistedSound => DataHandler?.PSyncHasWhitelistedSound ?? false;
+    /// <summary>1.15.6.443: track incoming .scd paths early (before not-drawn deferral checks) so whitelisted-sound pairs get tier 0 immediately.</summary>
+    public void PSyncTrackWhitelistedSounds(CharacterData? data) => DataHandler?.PSyncTrackWhitelistedSounds(data);
+    /// <summary>1.15.6.425: this download hash is one of the pair's sound files.</summary>
+    public bool PSyncIsSoundFile(string hash) => DataHandler?.PSyncIsSoundFile(hash) ?? false;
     public IReadOnlyCollection<string> PSyncMuteRedirectPaths => DataHandler?.PSyncMuteRedirectPaths ?? [];
     public void PSyncObserveForeignSound(string gamePath) => DataHandler?.PSyncObserveForeignSound(gamePath);
     public void PSyncUpdateMuteRedirects() => DataHandler?.PSyncUpdateMuteRedirects();
@@ -308,8 +316,15 @@ public class Pair
         return true;
     }
 
-    /// <summary>1.15.6.423: queue a forced cached reapply for when the running application ends; false when none is running.</summary>
-    public bool QueueReapplyIfBusy() => DataHandler?.PSyncQueueReapplyIfBusy() ?? false;
+    /// <summary>1.15.6.423: queue a cached reapply for when the running application ends (forced if any queued request was); false when none is running.
+    /// 1.15.6.440 (B1): preserves Light and CapRefresh flags (Full wins over Light).</summary>
+    public bool QueueReapplyIfBusy(bool force = true, bool light = false, bool capRefresh = false)
+        => DataHandler?.PSyncQueueReapplyIfBusy(force: force, light: light, capRefresh: capRefresh) ?? false;
+
+    /// <summary>1.15.6.424 (423 audit I-2): drop the user-reapply flags when a queued or started reapply stops without applying.</summary>
+    public void ClearUserReapplyFlags() => DataHandler?.ForkClearUserReapplyFlags();
+    /// <summary>1.15.6.443: supersede any pending sound-only fallback redraw when a reapply is dropped.</summary>
+    public void PSyncSupersedeSoundOnlyFallback() => DataHandler?.PSyncSupersedeSoundOnlyFallback();
 
     /// <summary>1.15.5.1217: revert this pair's applied mods (budget hold / block) but keep their data for a later reapply.</summary>
     public async Task ReleaseAppliedDataAsync(string why)
@@ -357,6 +372,27 @@ public class Pair
     /// <summary>1.15.6.217: a Noises list edit or the blacklist auto-mute option changed which of this pair's sounds are stripped.</summary>
     public bool PSyncBlacklistStripOutdated() => DataHandler?.PSyncBlacklistStripOutdated() ?? false;
 
+    /// <summary>1.15.6.425: the blacklist strip applies to this pair (auto-mute blacklisted on, no hand unmute override).</summary>
+    public bool PSyncBlacklistStripIsActive() => DataHandler?.PSyncBlacklistStripIsActive() ?? false;
+
+    /// <summary>1.15.6.425: own, referenced and observed sound paths of this pair (framework thread).</summary>
+    public List<string> PSyncSoundPathsForBlacklist() => DataHandler?.PSyncSoundPathsForBlacklist() ?? [];
+
+    /// <summary>1.15.6.425: a blacklist edit newly blocks a sound this pair may be playing: forced reapply with a redraw now, so a sound
+    /// that is already playing stops (the strip and the redirects alone only affect the next load). Queued if an apply is running.</summary>
+    public void PSyncSilenceBlacklistedNow()
+    {
+        if (!HasCachedData) return;
+        DataHandler?.PSyncArmBlacklistSilence();
+        ReapplyCachedData(forced: true);
+    }
+
+    /// <summary>1.15.6.424: the strip signature of the applied data (blacklisted sounds removed), null before the first apply.</summary>
+    public string? PSyncAppliedStripSignature => DataHandler?.PSyncAppliedStripSignature;
+
+    /// <summary>1.15.6.424: a load of this sound plays nothing because the blacklist auto-mute removed it from the applied data.</summary>
+    public bool PSyncIsStrippedPath(string gamePath) => DataHandler?.PSyncIsStrippedPath(gamePath) ?? false;
+
     /// <summary>1.15.6.215: files skipped on this pair's last apply because they are blocked (hash -> game path).</summary>
     public IReadOnlyCollection<KeyValuePair<string, string>> PSyncGetSkippedBadFiles() => DataHandler?.PSyncGetSkippedBadFiles() ?? [];
 
@@ -367,13 +403,38 @@ public class Pair
         return data.FileReplacements.SelectMany(k => k.Value).Select(r => r.Hash).Where(h => !string.IsNullOrWhiteSpace(h));
     }
 
-    public void ReapplyCachedData(bool forced = false)
+    /// <summary>1.15.6.426: <paramref name="caller"/> is logged (INF) for a forced reapply, so every redraw source shows in the log.</summary>
+    public void ReapplyCachedData(bool forced = false, [CallerMemberName] string caller = "")
     {
         if (HasCachedData)
         {
-            _mediator.Publish(new ReapplyCachedPairDataMessage(this, forced));
+            _mediator.Publish(new ReapplyCachedPairDataMessage(this, forced, caller));
+        }
+        else
+        {
+            // 1.15.6.440 (V3): if dropped before publishing, clear any armed one-shot reapply flags.
+            ClearUserReapplyFlags();
+            PSyncSupersedeSoundOnlyFallback();
         }
     }
+
+    /// <summary>1.15.6.426 (PFAF-26): a forced reapply that is "light" when nothing changed (visibility return, crowd-hold lift,
+    /// sweep): Glamourer, Customize+, heels and the other plugin data are sent again, but no mods and no redraw, as long as the data
+    /// is the applied data and the character is still drawn with the pair's temp collection. Otherwise it is a full forced reapply.</summary>
+    public void ReapplyCachedDataLight([CallerMemberName] string caller = "")
+    {
+        if (HasCachedData)
+        {
+            _mediator.Publish(new ReapplyCachedPairDataMessage(this, Force: true, Caller: caller, Light: true));
+        }
+    }
+
+    /// <summary>1.15.6.426: remember what a reapply request asks for (light, cap refresh, full) until the next cached apply.</summary>
+    public void PSyncNoteReapplyRequest(bool force, bool light, bool capRefresh) => DataHandler?.PSyncNoteReapplyRequest(force, light, capRefresh);
+
+    /// <summary>1.15.6.426: the texture cap job changed this pair's caps (see PairDataApplicationHandler.PSyncTextureCapRefresh).</summary>
+    public void PSyncTextureCapRefresh(bool gearChanged, bool bodyChanged, bool fromSettings)
+        => DataHandler?.PSyncTextureCapRefresh(gearChanged, bodyChanged, fromSettings);
 
     public Task ApplyCachedDataAync(Guid applicationBase, CancellationToken topLevelToken, bool forceApplyCustomization = false)
     {

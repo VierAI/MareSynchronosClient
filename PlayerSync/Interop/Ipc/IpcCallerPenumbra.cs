@@ -40,6 +40,7 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
     private readonly EventSubscriber<nint, int> _penumbraObjectIsRedrawn;
     private readonly AddTemporaryMod _penumbraAddTemporaryMod;
     private readonly AssignTemporaryCollection _penumbraAssignTemporaryCollection;
+    private readonly GetCollectionForObject _penumbraGetCollectionForObject; // 1.15.6.426
     private readonly ConvertTextureFile _penumbraConvertTextureFile;
     private readonly CreateTemporaryCollection _penumbraCreateNamedTemporaryCollection;
     private readonly GetEnabledState _penumbraEnabled;
@@ -71,6 +72,7 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
         _penumbraCreateNamedTemporaryCollection = new CreateTemporaryCollection(pi);
         _penumbraRemoveTemporaryCollection = new DeleteTemporaryCollection(pi);
         _penumbraAssignTemporaryCollection = new AssignTemporaryCollection(pi);
+        _penumbraGetCollectionForObject = new GetCollectionForObject(pi);
         _penumbraResolvePaths = new ResolvePlayerPathsAsync(pi);
         _penumbraEnabled = new GetEnabledState(pi);
         _penumbraModSettingChanged = ModSettingChanged.Subscriber(pi, (change, arg1, arg, b) =>
@@ -187,6 +189,25 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
         logger.LogTrace("Assigning Temp Collection {collName} to index {idx}, Success: {ret}", collName, idx, retAssign);
 
         return collName;
+    }
+
+    /// <summary>1.15.6.426: the collection Penumbra draws this object with right now (temporary collections included), or null
+    /// when the object is not valid or Penumbra can't be asked. Used to tell whether a pair that came back into view is still drawn
+    /// with its temp collection, so its reapply can skip the redraw.</summary>
+    public Guid? GetEffectiveCollectionOnFramework(int index)
+    {
+        _dalamudUtil.EnsureIsOnFramework();
+        if (!APIAvailable) return null;
+        try
+        {
+            var (valid, _, effective) = _penumbraGetCollectionForObject.Invoke(index);
+            return valid ? effective.Id : null;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Penumbra GetCollectionForObject failed for index {idx}", index);
+            return null;
+        }
     }
 
     public bool AssignTemporaryCollectionOnFramework(Guid collId, ushort index)
@@ -520,6 +541,14 @@ public sealed class IpcCallerPenumbra : DisposableMediatorSubscriberBase, IIpcCa
         // Fork perf: this fires for every redirected file load. Cheap checks first, ordinal compare instead of culture-aware.
         if (ptr == IntPtr.Zero)
         {
+#if PSYNC_INTERNAL
+            // 1.15.6.443: while a sound-only verify ticket is armed, trace unattached .scd loads matching an expected path (rate-limited).
+            if (MareSynchronos.PlayerData.Pairs.SoundOnlyVerifier.Shared.HasArmed && arg1.EndsWith(".scd", StringComparison.OrdinalIgnoreCase))
+            {
+                MareSynchronos.PlayerData.Pairs.SoundOnlyVerifier.Shared.TraceUnattachedLoad(
+                    raw: string.Equals(arg1, arg2, StringComparison.OrdinalIgnoreCase), arg1, arg2);
+            }
+#endif
             return;
         }
 

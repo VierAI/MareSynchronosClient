@@ -28,7 +28,9 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
     private readonly Dictionary<Pair, CharacterDataApplication> _applyQueuedDataQueue = [];
     private readonly object _deferredApplicationLock = new();
     private readonly ConcurrentDictionary<Pair, CharacterDataApplication> _deferredPairDataApplications = [];
-    private readonly HashSet<Pair> _runningApplyDataTasks = [];
+    // 1.15.6.444 (Blocker 4): keyed by per-run ID so a finishing task never removes a newer run that replaced it.
+    private readonly Dictionary<Pair, long> _runningApplyDataTasks = [];
+    private long _runningApplyDataRunId;
     // Fork: per-pair retry backoff after a failed application (1 s doubling to 60 s), so a pair that keeps failing the same
     // way is not retried on every 250 ms deferred tick. Reset on success, new full data, a reapply request, or the pair leaving view.
     private readonly ConcurrentDictionary<Pair, (int Failures, DateTimeOffset NextTry, string Reason)> _failureBackoff = new();
@@ -71,9 +73,27 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
         }
         _maxConcurrentApplyData = _configurationService.Current.MaxConcurrentApplications < 1 ? 1 : _configurationService.Current.MaxConcurrentApplications;
 
-        Mediator.Subscribe<ReapplyCachedPairDataMessage>(this, (msg) => { ResetBackoff(msg.Pair); _ = ReapplyCachedPairData(msg.Pair, msg.Force); });
+        Mediator.Subscribe<ReapplyCachedPairDataMessage>(this, (msg) =>
+        {
+            // 1.15.6.426 (PFAF-26): every forced reapply is logged with who asked for it, so each redraw source shows in the log.
+            // 1.15.6.427 (426 audit L-1): light requests (sweeps, visibility returns) are Debug; the pair is named by alias or UID.
+            if (msg.Force)
+            {
+                var caller = string.IsNullOrEmpty(msg.Caller) ? "unknown" : msg.Caller;
+                if (msg.Light)
+                    Logger.LogDebug("Forced reapply of {pair} requested by {caller} (light: no mods or redraw if unchanged)", msg.Pair.UserData.AliasOrUID, caller);
+                else
+                    Logger.LogInformation("Forced reapply of {pair} requested by {caller}", msg.Pair.UserData.AliasOrUID, caller);
+            }
+            msg.Pair.PSyncNoteReapplyRequest(msg.Force, msg.Light, msg.CapRefresh);
+            ResetBackoff(msg.Pair);
+            // 1.15.6.440 (B1): pass Light and CapRefresh through so a busy-queued light reapply stays light.
+            _ = ReapplyCachedPairData(msg.Pair, msg.Force, msg.Light, msg.CapRefresh);
+        });
         // 1706: texture cap made smaller copies for a visible pair; re-apply so they are swapped in now.
-        Mediator.Subscribe<TextureCapReadyMessage>(this, (msg) => _pairManager.GetVisiblePairs().FirstOrDefault(x => string.Equals(x.UserData.UID, msg.Uid, StringComparison.Ordinal))?.ReapplyCachedData(forced: true));
+        // 1.15.6.426: visible pairs only, and never a full redraw for gear (Pair.PSyncTextureCapRefresh decides).
+        Mediator.Subscribe<TextureCapReadyMessage>(this, (msg) => _pairManager.GetVisiblePairs().FirstOrDefault(x => string.Equals(x.UserData.UID, msg.Uid, StringComparison.Ordinal))
+            ?.PSyncTextureCapRefresh(msg.GearChanged, msg.BodyChanged, msg.FromSettings));
         // 1.15.6.219: a pair came back after a reconnect without new data from the server: queue its kept data like received data.
         // 1.15.6.220: take the kept data only now, under the same lock server data uses to drop it, and skip when the pair is paused
         // or already has data (cached, queued, deferred or running), so the older kept copy never replaces newer server data.
@@ -176,7 +196,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
     {
         lock (_applyDataLock)
         {
-            if (_runningApplyDataTasks.Contains(pair)) return true;
+            if (_runningApplyDataTasks.ContainsKey(pair)) return true;
             if (_applyQueuedDataQueue.TryGetValue(pair, out var q) && q.Dto.AddonPlugin == null) return true;
         }
         return _deferredPairDataApplications.TryGetValue(pair, out var d) && d.Dto.AddonPlugin == null;
@@ -202,7 +222,13 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
 
         CharacterDataApplication queuedData;
         queuedData = new(dto, Interlocked.Increment(ref _dataApplicationSequence));
-        if (dto.AddonPlugin == null) ResetBackoff(pair); // new full data: retry right away
+        if (dto.AddonPlugin == null)
+        {
+            // 1.15.6.443: track incoming whitelisted sounds before checking CanApplyModdedData/DefersForNotDrawn,
+            // so a non-listed DJ who is currently not drawn gets boosted to tier 0 immediately and is not deferred.
+            pair.PSyncTrackWhitelistedSounds(dto.CharaData);
+            ResetBackoff(pair); // new full data: retry right away
+        }
 
         if (!pair.CanApplyModdedData || DeferringDataApplications) // defer this pair for now
         {
@@ -253,7 +279,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
         }
     }
 
-    private async Task ReapplyCachedPairData(Pair pair, bool force = true)
+    private async Task ReapplyCachedPairData(Pair pair, bool force = true, bool light = false, bool capRefresh = false)
     {
         int attempts = 0;
         bool waitForDrawReady = false;
@@ -289,6 +315,8 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
                 {
                     Logger.LogDebug("Cached data application for {pair} stopped! {pair} {cached} {conn} {visible} {data}",
                         pair?.PairUIDName ?? string.Empty, pair == null, pair.CachedPlayer == null, !_isConnected, !pair.IsVisible, !pair.HasCachedData);
+                    pair?.ClearUserReapplyFlags(); // 1.15.6.424 (423 audit I-2)
+                    pair?.PSyncSupersedeSoundOnlyFallback();
                     return;
                 }
 
@@ -297,6 +325,8 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
                     // 1.15.5.1217: blocked / budget hold / not drawn (tier 3-4): remember and reapply when the hold lifts.
                     MareSynchronos.Services.PSyncCrowd.PendingReapply[pair.UserData.UID] = 0;
                     Logger.LogDebug("Cached data application for {pair} held: {why}", pair.PairUIDName, MareSynchronos.Services.PSyncCrowd.DescribeWait(pair));
+                    pair.ClearUserReapplyFlags(); // 1.15.6.424 (423 audit I-2)
+                    pair.PSyncSupersedeSoundOnlyFallback();
                     return;
                 }
 
@@ -305,7 +335,8 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
                 {
                     // 1.15.6.423: do not drop it (an unmute during the mute's redraw never restored the sound). Queue it for
                     // when the running application ends; if that already ended, try again now.
-                    if (pair.QueueReapplyIfBusy())
+                    // 1.15.6.440 (B1): preserve Light and CapRefresh when queueing behind a running application.
+                    if (pair.QueueReapplyIfBusy(force, light, capRefresh))
                     {
                         Logger.LogDebug("[BASE-{appBase}] Cached data application for {pair} queued: another application is running",
                             applicationBase, pair.PairUIDName);
@@ -397,6 +428,9 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
     /// <summary>1.15.5.1414: an apply that gave up because the character never became drawn and ready is retried later.</summary>
     private void QueuePendingReapplyAfterDrawWait(Pair? pair)
     {
+        // 1.15.6.440 (V3): this reapply did not run; clear any one-shot reapply redraw flags before deferring.
+        pair?.ClearUserReapplyFlags();
+        pair?.PSyncSupersedeSoundOnlyFallback();
         if (pair == null || !pair.IsVisible || !pair.HasCachedData) return;
         MareSynchronos.Services.PSyncCrowd.PendingReapply[pair.UserData.UID] = 0;
         Logger.LogDebug("Cached data application for {pair} not drawn and ready, or its files were still incomplete; queued a pending reapply", pair.PairUIDName);
@@ -443,7 +477,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
             bool isRunning;
             lock (_applyDataLock)
             {
-                isRunning = _runningApplyDataTasks.Contains(pair);
+                isRunning = _runningApplyDataTasks.ContainsKey(pair);
             }
             if (isRunning)
             {
@@ -566,25 +600,32 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
     {
         var running = new int[MareSynchronos.WebAPI.Files.TierSlots.Tiers];
         var demand = new int[MareSynchronos.WebAPI.Files.TierSlots.Tiers];
-        foreach (var p in _runningApplyDataTasks) running[MareSynchronos.WebAPI.Files.TierSlots.Clamp(MareSynchronos.WebAPI.Files.PriorityWorkGate.SafeTier(p))]++;
+        foreach (var p in _runningApplyDataTasks.Keys) running[MareSynchronos.WebAPI.Files.TierSlots.Clamp(MareSynchronos.WebAPI.Files.PriorityWorkGate.SafeTier(p))]++;
         var queuedTiers = new int[_applyDataQueue.Count];
         for (var i = 0; i < _applyDataQueue.Count; i++)
         {
             var p = _applyDataQueue[i];
-            if (_runningApplyDataTasks.Contains(p)) { queuedTiers[i] = -1; continue; }
+            if (_runningApplyDataTasks.ContainsKey(p)) { queuedTiers[i] = -1; continue; }
             var t = MareSynchronos.WebAPI.Files.TierSlots.Clamp(MareSynchronos.WebAPI.Files.PriorityWorkGate.SafeTier(p));
             queuedTiers[i] = t;
             demand[t]++;
         }
         for (var t = 0; t < demand.Length; t++) demand[t] += running[t];
         var allow = _maxConcurrentApplyData == 0 ? null : MareSynchronos.WebAPI.Files.TierSlots.Allowances(_maxConcurrentApplyData, demand);
+        var bestIdx = -1;
+        var bestTier = int.MaxValue;
         for (var i = 0; i < queuedTiers.Length; i++)
         {
             var t = queuedTiers[i];
             if (t < 0) continue;
-            if (allow == null || running[t] < allow[t]) return i;
+            if ((allow == null || running[t] < allow[t]) && t < bestTier)
+            {
+                bestTier = t;
+                bestIdx = i;
+                if (bestTier == 0) break;
+            }
         }
-        return -1;
+        return bestIdx;
     }
 
     private async Task ProcessApplyDataQueue(CancellationToken cancellationToken)
@@ -604,7 +645,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
                         continue;
                     }
 
-                    List<(Pair, CharacterDataApplication)> dataToApply = [];
+                    List<(Pair, CharacterDataApplication, long)> dataToApply = [];
 
                     lock (_applyDataLock)
                     {
@@ -627,15 +668,16 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
                                 continue;
                             }
 
-                            _runningApplyDataTasks.Add(pair);
-                            dataToApply.Add((pair, queuedData));
+                            var runId = ++_runningApplyDataRunId;
+                            _runningApplyDataTasks[pair] = runId;
+                            dataToApply.Add((pair, queuedData, runId));
                         }
                     }
 
                     foreach (var pairToDto in dataToApply)
                     {
                         // each task will remove its pair in the finally clause
-                        _ = ApplyPairDataAsync(pairToDto.Item1, pairToDto.Item2);
+                        _ = ApplyPairDataAsync(pairToDto.Item1, pairToDto.Item2, pairToDto.Item3);
                     }
                 }
             }
@@ -647,7 +689,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
     }
 
     // This handles running and awaiting the data application pipeline
-    private async Task ApplyPairDataAsync(Pair pair, CharacterDataApplication queuedData)
+    private async Task ApplyPairDataAsync(Pair pair, CharacterDataApplication queuedData, long runId)
     {
         Stopwatch? stopwatch = null;
         var dto = queuedData.Dto;
@@ -657,10 +699,17 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
         bool failureLogged = false;
         bool thresholdPaused = false;
         Guid applicationBase = Guid.NewGuid();
+        CancellationToken pipelineToken = CancellationToken.None;
 
         try
         {
-            _dataApplicationPipelineTopLevelCts!.Token.ThrowIfCancellationRequested();
+            var pipelineCts = _dataApplicationPipelineTopLevelCts;
+            if (pipelineCts == null)
+            {
+                throw new OperationCanceledException();
+            }
+            pipelineToken = pipelineCts.Token;
+            pipelineToken.ThrowIfCancellationRequested();
 
             if (!pair.CanApplyModdedData || DeferringDataApplications)
             {
@@ -681,7 +730,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
             Logger.LogDebug("[BASE-{appBase}] Starting queued data application for {pair}", applicationBase, pair.PairUIDName);
             // The entire pipeline chains a Task so we know when it's finished (or fails)
             // If a pair is no longer valid by the time it gets through the queue, the pipeline will throw and requeue the data application
-            await pair.ApplyDataAsync(applicationBase, dto, version, _dataApplicationPipelineTopLevelCts!.Token).ConfigureAwait(false);
+            await pair.ApplyDataAsync(applicationBase, dto, version, pipelineToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -703,7 +752,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
                 return;
             }
 
-            if (!_dataApplicationPipelineTopLevelCts!.Token.IsCancellationRequested && _isConnected && !_isZoning)
+            if (!pipelineToken.IsCancellationRequested && _isConnected && !_isZoning)
             {
                 if (ShouldPublishApplyFailure(pair, ex.Reason))
                 {
@@ -730,9 +779,26 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
         }
         finally
         {
+            // 1.15.6.444 (Blocker 4): release the pair gate and remove this run from _runningApplyDataTasks
+            // synchronously at the top of finally BEFORE any await, so cancellation, disposal, or a null CTS
+            // can never leave the pair wedged.
+            try
+            {
+                if (hasStarted)
+                {
+                    pair.EndDataApplication(applicationBase); // release the gate
+                }
+            }
+            finally
+            {
+                lock (_applyDataLock)
+                {
+                    ApplyTaskCleanup.TryRemoveRun(_runningApplyDataTasks, pair, runId);
+                }
+            }
+
             if (hasStarted)
             {
-                pair.EndDataApplication(applicationBase); // release the gate
                 stopwatch?.Stop();
                 if (hadErrors)
                 {
@@ -758,12 +824,7 @@ public sealed class PairDataApplicationManager : DisposableMediatorSubscriberBas
                         applicationBase, pair.PairUIDName, stopwatch!.ElapsedMilliseconds);
                 }
 
-                await Task.Delay(20 + Random.Shared.Next(1, 10), _dataApplicationPipelineTopLevelCts!.Token).ConfigureAwait(false);
-            }
-
-            lock (_applyDataLock)
-            {
-                _runningApplyDataTasks.Remove(pair); // ensure we always remove the entry, pass or fail
+                await ApplyTaskCleanup.SafePostApplyDelayAsync(20 + Random.Shared.Next(1, 10), _dataApplicationPipelineTopLevelCts).ConfigureAwait(false);
             }
         }
     }

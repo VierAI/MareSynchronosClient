@@ -165,6 +165,10 @@ public static class EmoteSoundRestart
             && !PoseBlocked(chara); // a sitting or posed character is not "restartable": a sound-only change redraws them instead
     }
 
+    /// <summary>1.15.6.427 (PFAF-27): the character's current mode name (for the sound-only logs). Call on the framework thread.</summary>
+    public static unsafe string ReadMode(nint address)
+        => address == nint.Zero ? "-" : ((Character*)address)->Mode.ToString();
+
     public static unsafe bool TryReplayEmote(ILogger logger, nint address, string who)
     {
         if (address == nint.Zero) return false;

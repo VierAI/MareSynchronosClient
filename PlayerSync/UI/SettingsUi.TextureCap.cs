@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using MareSynchronos.Services;
 using MareSynchronos.Services.TextureCap;
+using MareSynchronos.Utils;
 using System.Numerics;
 
 namespace MareSynchronos.UI;
@@ -22,7 +23,7 @@ public partial class SettingsUi
             + "Each size below is its own switch with its own model size in cm (the longest side of the model's bounding box; a texture shared by several models uses the largest one). "
             + "A separate option also reduces any of their textures above a chosen maximum (1k, 2k or 4k) to that size. Your own textures are never changed. "
             + "Index/ID maps, VFX and UI are never changed.");
-        UiSharedService.ColorTextWrapped("Smaller copies are made in the background by dropping mip levels (no recompression) and are used from the next time that player is applied. Original files are never changed.", ImGuiColors.DalamudYellow);
+        UiSharedService.ColorTextWrapped("Smaller copies are made in the background by dropping mip levels (no recompression). Gear switches to them in place without redrawing the player; with Gear and bodies, a body texture needs one redraw. Original files are never changed.", ImGuiColors.DalamudYellow);
         ImGui.Dummy(new Vector2(6));
 
         var enabled = cfg.TextureCapEnabled;
@@ -32,6 +33,18 @@ public partial class SettingsUi
             VierAIConfigStore.MarkDirty();
             TextureCapService.Instance?.NotifySettingsChanged();
         }
+
+        // 1.15.6.426 (PFAF-26): what the cap (and the clamp) may shrink. Gear only is the default.
+        ImGui.SameLine();
+        var scope = TextureCapRules.NormalizeScope(cfg.TextureCapScope);
+        ImGui.SetNextItemWidth(140 * ImGuiHelpers.GlobalScale);
+        if (ImGui.Combo("##texcapScope", ref scope, TextureCapRules.ScopeLabels, TextureCapRules.ScopeLabels.Length))
+        {
+            cfg.TextureCapScope = TextureCapRules.NormalizeScope(scope);
+            VierAIConfigStore.MarkDirty();
+            TextureCapService.Instance?.NotifySettingsChanged();
+        }
+        _uiShared.DrawHelpText(TextureCapRules.ScopeTooltip);
 
         // 1.15.6.416: independent of the size/cm tiers (not greyed out when the cap is off).
         // 1.15.6.421: indented under the cap, and "Clamp max texture size to [1k/2k/4k]" instead of a fixed 4k.
@@ -131,6 +144,8 @@ public partial class SettingsUi
                 cfg.TextureCapExemptUIDs.Add(_textureCapExemptInput.Trim());
                 _textureCapExemptInput = string.Empty;
                 VierAIConfigStore.MarkDirty();
+                // 1.15.6.442: recompute live savings immediately when exemption changes.
+                TextureCapService.Instance?.NotifySettingsChanged();
             }
             foreach (var uid in cfg.TextureCapExemptUIDs.ToList())
             {
@@ -140,6 +155,7 @@ public partial class SettingsUi
                 {
                     cfg.TextureCapExemptUIDs.Remove(uid);
                     VierAIConfigStore.MarkDirty();
+                    TextureCapService.Instance?.NotifySettingsChanged();
                 }
             }
         }
@@ -152,30 +168,41 @@ public partial class SettingsUi
             return;
         }
 
-        var (files, bytes) = service.Cache.DiskUsage();
-        ImGui.TextUnformatted($"Estimated VRAM saved (players currently applied): {UiSharedService.ByteToString(service.TotalSavedBytes)}");
+        // 1.15.6.442: accurate one-line summary for present players + button to open the dedicated Texture Cap Savings window
+        // (per-player list, 2-hour graph, and per-bucket breakdown live in TextureCapStatsUi).
+        var headline = service.CurrentHeadline;
+        var vram = service.LastVram;
+        var pct = vram.HasTotal ? TextureCapHistory.ComputeSavedPercent(headline.TotalSavedBytes, vram.TotalDedicatedBytes) : null;
+        var pctText = pct.HasValue
+            ? $" ({pct.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}% of VRAM)"
+            : string.Empty;
+        ImGui.TextUnformatted(
+            $"Saving ~{UiSharedService.ByteToString(headline.TotalSavedBytes)} estimated texture memory for {headline.PresentPlayers} player(s) present{pctText}");
+        UiSharedService.AttachToolTip(
+            $"Estimated texture memory saved for players currently rendered on screen (gear {UiSharedService.ByteToString(headline.GearSavedBytes)}, "
+            + $"body {UiSharedService.ByteToString(headline.BodySavedBytes)}). Computed from .tex headers; departed, paused and unloaded players are excluded.");
+
+        if (ImGui.Button("Open Texture Cap Savings...##texcapOpenStats"))
+            Mediator.Publish(new Services.Mediator.UiOpenMessage(typeof(TextureCapStatsUi)));
+        UiSharedService.AttachToolTip($"Opens the Texture Cap Savings window (graph over time, per-rule breakdown, and per-player table). Also: {CommandAlias.Active} texcap.");
+
+        // 1.15.6.442: clearly label session / all-time totals as smaller copies made, not current VRAM.
+        var ledger = service.Ledger;
+        ImGui.TextColored(ImGuiColors.DalamudGrey,
+            $"Smaller copies made: {UiSharedService.ByteToString(ledger.SessionGear + ledger.SessionBody)} this session ({ledger.SessionTextures} textures) / "
+            + $"{UiSharedService.ByteToString(ledger.TotalGear + ledger.TotalBody)} all time");
+        UiSharedService.AttachToolTip(
+            "Cumulative estimated texture memory difference of smaller copies created and used (each unique copy counted once per session). Not current VRAM.");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Reset total##texcapResetTotal"))
+            service.ResetSavingsTotals();
+        UiSharedService.AttachToolTip("Starts the all-time total over from this session's savings.");
+
+        var (files, bytes) = service.CachedDiskUsage;
         ImGui.TextUnformatted($"Smaller copies on disk: {files} ({UiSharedService.ByteToString(bytes)}), waiting jobs: {service.QueueLength}, skipped textures: {service.Cache.FailedCount}");
         if (ImGui.Button("Delete smaller copies"))
             service.ClearAll();
         UiSharedService.AttachToolTip("Deletes the files in the cache's downscaled folder. Players switch back to full-size textures on their next apply.");
-
-        var rows = service.Stats.Where(s => s.Value.SavedBytes > 0 || s.Value.Capped > 0).OrderByDescending(s => s.Value.SavedBytes).ToList();
-        if (rows.Count == 0) return;
-        using var table = ImRaii.Table("##texcapstats", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit);
-        if (!table) return;
-        ImGui.TableSetupColumn("Player");
-        ImGui.TableSetupColumn("Capped textures");
-        ImGui.TableSetupColumn("In use");
-        ImGui.TableSetupColumn("VRAM saved");
-        ImGui.TableHeadersRow();
-        foreach (var (_, s) in rows)
-        {
-            ImGui.TableNextRow();
-            ImGui.TableNextColumn(); ImGui.TextUnformatted(s.Name);
-            ImGui.TableNextColumn(); ImGui.TextUnformatted(s.Capped.ToString());
-            ImGui.TableNextColumn(); ImGui.TextUnformatted(s.Swapped.ToString());
-            ImGui.TableNextColumn(); ImGui.TextUnformatted(UiSharedService.ByteToString(s.SavedBytes));
-        }
     }
 
     private static readonly int[] CapSizes = [256, 512, 1024, 2048];

@@ -71,8 +71,16 @@ public class FileImageTransferHandler
         if (string.IsNullOrWhiteSpace(downloadUrl))
             return null;
 
+        // 1.15.6.440 (P4): validate server-supplied profile image URL before connecting (no query string in warning log).
+        if (!MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.TryValidateDownloadUrl(downloadUrl, _fileTransferOrchestrator.ConfiguredServiceUri, out var validatedUri, out var reason))
+        {
+            _logger.LogWarning("Rejected profile image download URL {url}: {reason}",
+                MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(downloadUrl), reason);
+            return null;
+        }
+
         // make sure to set withToken to false else we get errors downloading from R2
-        using var response = await _fileTransferOrchestrator.SendRequestAsync(HttpMethod.Get, new Uri(downloadUrl), ct,
+        using var response = await _fileTransferOrchestrator.SendRequestAsync(HttpMethod.Get, validatedUri!, ct,
             httpCompletionOption: HttpCompletionOption.ResponseHeadersRead, withToken: false).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)

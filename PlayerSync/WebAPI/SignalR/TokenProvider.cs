@@ -68,7 +68,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                     tokenUri = MareAuth.AuthFullPath(new Uri(_serverManager.CurrentAuthServiceUri));
                     var secretKey = _serverManager.GetSecretKey(out _)!;
                     var auth = secretKey.GetHash256();
-                    _logger.LogInformation("Sending SecretKey Request to server with auth {auth}", string.Join("", identifier.SecretKeyOrOAuth.Take(10)));
+                    _logger.LogInformation("Sending SecretKey Request to server with auth {auth}", TokenRedaction.Redact(identifier.SecretKeyOrOAuth));
                     var httpClient = _httpClientProvider.GetHttpClient();
                     string ident = await _dalamudUtil.RunOnFrameworkThread(() => _dalamudUtil.GetHashedCIDFromPlayerPointer()).ConfigureAwait(false);
                     result = await httpClient.PostAsync(tokenUri, new FormUrlEncodedContent(
@@ -86,7 +86,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                         new KeyValuePair<string, string>("charaIdent", identifier.CharaHash)
                         ]);
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", identifier.SecretKeyOrOAuth);
-                    _logger.LogInformation("Sending OAuth Request to server with auth {auth}", string.Join("", identifier.SecretKeyOrOAuth.Take(10)));
+                    _logger.LogInformation("Sending OAuth Request to server with auth {auth}", TokenRedaction.Redact(identifier.SecretKeyOrOAuth));
                     var httpClient = _httpClientProvider.GetHttpClient();
                     result = await httpClient.SendAsync(request, ct).ConfigureAwait(false);
                 }
@@ -104,7 +104,8 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             }
 
             response = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
-            _logger.LogTrace(response);
+            // 1.15.6.440 (P1): never log the raw Bearer JWT at any level.
+            _logger.LogTrace("GetNewToken: response {response}", TokenRedaction.Redact(response));
             result.EnsureSuccessStatusCode();
             _tokenCache[identifier] = response;
         }
@@ -131,7 +132,8 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
         var handler = new JwtSecurityTokenHandler();
         var jwtToken = handler.ReadJwtToken(response);
-        _logger.LogTrace("GetNewToken: JWT {token}", response);
+        // 1.15.6.440 (P1): never log the raw Bearer JWT at any level.
+        _logger.LogTrace("GetNewToken: JWT {token}", TokenRedaction.Redact(response));
         _logger.LogDebug("GetNewToken: Valid until {date}, ValidClaim until {date}", jwtToken.ValidTo,
                 new DateTime(long.Parse(jwtToken.Claims.Single(c => string.Equals(c.Type, "expiration_date", StringComparison.Ordinal)).Value), DateTimeKind.Utc));
         var dateTimeMinus10 = DateTime.UtcNow.Subtract(TimeSpan.FromMinutes(10));
@@ -264,7 +266,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         var tokenUri = MareAuth.RenewOAuthTokenFullPath(new Uri(_serverManager.CurrentAuthServiceUri));
         HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, tokenUri.ToString());
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", oauth2.Value.OAuthToken);
-        _logger.LogInformation("Sending Request to server with auth {auth}", string.Join("", oauth2.Value.OAuthToken.Take(10)));
+        _logger.LogInformation("Sending Request to server with auth {auth}", TokenRedaction.Redact(oauth2.Value.OAuthToken));
         var httpClient = _httpClientProvider.GetHttpClient();
         var result = await httpClient.SendAsync(request).ConfigureAwait(false);
 

@@ -68,15 +68,35 @@ namespace MareSynchronos.WebAPI.SignalR
             return serviceGateways.Select(gateway =>  gateway.GatewayUri.Host.Split('.')[0]).ToList();
         }
 
-        public async Task<bool> TryValidateServiceGateway(string serviceGateway, string serviceDomain, CancellationToken ct = default)
+        private static HttpClient CreateGatewayHttpClient()
         {
-            using var httpClient = new HttpClient
+            // 1.15.6.444 (Blocker 3): refuse redirects and reject non-public DNS resolutions on gateway probes.
+            var handler = new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                UseProxy = false,
+                ConnectCallback = (context, ct) => NetworkUrlValidation.ConnectWithIpValidationAsync(
+                    context.DnsEndPoint.Host,
+                    context.DnsEndPoint.Port,
+                    configuredServiceUri: null,
+                    ct),
+            };
+            var httpClient = new HttpClient(handler, disposeHandler: true)
             {
                 Timeout = TimeSpan.FromMilliseconds(2000)
             };
             httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("PlayerSync");
+            return httpClient;
+        }
 
-            Uri serviceUri = MakeServiceGatewaysFromHosts([serviceGateway], serviceDomain)[0];
+        public async Task<bool> TryValidateServiceGateway(string serviceGateway, string serviceDomain, CancellationToken ct = default)
+        {
+            using var httpClient = CreateGatewayHttpClient();
+
+            var serviceUris = MakeServiceGatewaysFromHosts([serviceGateway], serviceDomain);
+            if (serviceUris.Count == 0)
+                return false;
+            Uri serviceUri = serviceUris[0];
 
             // this returns null if any part of the web request fails
             var gatewayResult = await CheckGatewayAsync(httpClient, serviceUri, ct).ConfigureAwait(false);
@@ -102,11 +122,7 @@ namespace MareSynchronos.WebAPI.SignalR
                 throw new NotSupportedException();
             }
 
-            using var httpClient = new HttpClient
-            {
-                Timeout = TimeSpan.FromMilliseconds(2000)
-            };
-            httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("PlayerSync");
+            using var httpClient = CreateGatewayHttpClient();
 
             Logger.LogTrace("{service} Host: {host} Domain: {domain}", nameof(GatewayUtils), subdomain, serviceDomain);
 
@@ -184,12 +200,25 @@ namespace MareSynchronos.WebAPI.SignalR
             }
         }
 
-        private static List<Uri> MakeServiceGatewaysFromHosts(List<string> hosts, string domain)
+        private List<Uri> MakeServiceGatewaysFromHosts(List<string> hosts, string domain)
         {
             var uris = new List<Uri>();
             foreach (var host in hosts)
             {
-                Uri uri = new Uri($"https://{host}.{domain}");
+                // 1.15.6.440 (P2): each gateway host from DNS TXT/CSV must be a single valid DNS label (1-63 letters/digits/hyphen, no dots/slashes/ports).
+                if (!NetworkUrlValidation.IsValidDnsLabel(host))
+                {
+                    Logger.LogWarning("{service} Ignoring invalid gateway label (len={len})", nameof(GatewayUtils), host?.Length ?? 0);
+                    continue;
+                }
+
+                if (!Uri.TryCreate($"https://{host}.{domain}", UriKind.Absolute, out var uri)
+                    || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                {
+                    Logger.LogWarning("{service} Ignoring malformed gateway URI for label {label}", nameof(GatewayUtils), host);
+                    continue;
+                }
+
                 uris.Add(uri);
             }
 

@@ -360,3 +360,6 @@ docs/vendor
 # Six Labors license files are injected at build time, never committed
 sixlabors.lic
 *.lic
+
+# 1.15.6.440 (E1): local private leak-check word list and bot IDs (never committed)
+build/check-public-artifacts.local.json

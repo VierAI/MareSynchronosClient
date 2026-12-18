@@ -54,11 +54,7 @@ public static class PSyncForeignSounds
 
     /// <summary>True if the resolved path is a file on disk (not a game path).</summary>
     public static bool IsDiskPath(string? filePath)
-    {
-        if (string.IsNullOrEmpty(filePath)) return false;
-        var p = ScdInfo.NormalizePath(filePath);
-        return p.Length > 2 && (p[1] == ':' || p.StartsWith("\\\\", StringComparison.Ordinal) || p.StartsWith('/'));
-    }
+        => !string.IsNullOrEmpty(filePath) && SoundListingRules.IsDiskPath(ScdInfo.NormalizePath(filePath));
 
     /// <summary>.scd game paths referenced inside these files (applied .tmb/.pap/.avfx cache files). Runs off the game thread;
     /// results are cached per file path. Unreadable or very large files are skipped.</summary>

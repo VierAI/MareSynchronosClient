@@ -1,6 +1,7 @@
 using MareSynchronos.API.Data;
 using MareSynchronos.MareConfiguration;
 using MareSynchronos.Services.Mediator;
+using MareSynchronos.Services.ServerConfiguration;
 using MareSynchronos.WebAPI.Files.Models;
 using MareSynchronos.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
@@ -16,6 +17,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly HttpClientProvider _httpClientProvider;
     private readonly MareConfigService _mareConfig;
     private readonly TokenProvider _tokenProvider;
+    private readonly ServerConfigurationManager _serverManager;
     private readonly object _runningDownloadsLock = new();
     private readonly ConcurrentDictionary<string, DownloadTask> _runningDownloads = new(StringComparer.OrdinalIgnoreCase);
     private readonly DownloadPriorityQueue _priorityQueue;
@@ -49,14 +51,17 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private int CurrentlyUsedUploadSlots => _availableUploadSlots - _uploadSemaphore.CurrentCount + _uploadSlotsToReclaim;
 
     public FileTransferOrchestrator(ILogger<FileTransferOrchestrator> logger, MareConfigService mareConfig,
-        MareMediator mediator, TokenProvider tokenProvider, HttpClientProvider httpClientProvider, DownloadPriorityQueue priorityQueue) : base(logger, mediator)
+        MareMediator mediator, TokenProvider tokenProvider, HttpClientProvider httpClientProvider, DownloadPriorityQueue priorityQueue,
+        ServerConfigurationManager serverManager) : base(logger, mediator)
     {
         _priorityQueue = priorityQueue;
         _priorityQueue.SetSlotAcquirer(() => _downloadSemaphore.Wait(0));
+        _priorityQueue.SetSlotReleaser(() => ReleaseDownloadSlot()); // 1.15.6.427 (PFAF-28): a slot handed to a cancelled waiter goes back
         _priorityQueue.SetSlotLimit(() => EffectiveDownloadLimit(_mareConfig.Current.ParallelDownloads)); // 1.15.6.213 per-tier split
         _mareConfig = mareConfig;
         _tokenProvider = tokenProvider;
         _httpClientProvider = httpClientProvider;
+        _serverManager = serverManager;
 
         var configuredDownloads = Math.Clamp(mareConfig.Current.ParallelDownloads, 1, MaxTransferSlots);
         _availableDownloadSlots = EffectiveDownloadLimit(configuredDownloads);
@@ -92,6 +97,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     }
 
     public Uri? FilesCdnUri { private set; get; }
+    // 1.15.6.440 (P4): user-configured service URL (used as the sole trust anchor for local-testing http/private exceptions).
+    public Uri? ConfiguredServiceUri => Uri.TryCreate(_serverManager.CurrentServer.ServerUri, UriKind.Absolute, out var uri) ? uri : null;
     public List<FileTransfer> ForbiddenTransfers { get; } = [];
     public bool IsInitialized => FilesCdnUri != null;
     public HttpRequestHeaders DefaultRequestHeaders => _httpClientProvider.GetHttpClient().DefaultRequestHeaders;
@@ -118,7 +125,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         }
     }
 
-    /// <param name="key">The key (file hash) that was passed to <see cref="WaitForDownloadSlotAsync"/>.</param>
+    /// <param name="key">The key (file hash) that was passed to <see cref="WaitForDownloadSlot"/>.</param>
     public void ReleaseDownloadSlot(string? key = null)
     {
         _priorityQueue.OnSlotReleased(key);
@@ -126,6 +133,16 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         _priorityQueue.Pump();
         if (released)
             Mediator.Publish(new DownloadLimitChangedMessage());
+    }
+
+    /// <summary>
+    /// 1.15.6.428: the wait for a slot ended in a cancellation. The slot is released only when this waiter is the recorded holder.
+    /// A cancelled waiter of a file that another download of the same hash now holds is left alone (no extra semaphore permit,
+    /// no lost tier accounting). The release itself is keyless so a later same-hash holder is not forgotten.
+    /// </summary>
+    public void ReleaseDownloadSlotIfHeld(in SlotTicket ticket)
+    {
+        if (_priorityQueue.TryForgetHolder(ticket.Key, ticket.Sequence)) ReleaseDownloadSlot();
     }
 
     public void ReleaseUploadSlot()
@@ -421,21 +438,29 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     }
 
     /// <summary>
-    /// Waits for a download slot through the priority queue. Priority downloads are handed free slots first.
+    /// Starts waiting for a download slot through the priority queue. Await <see cref="SlotTicket.Task"/>; when it completes the slot
+    /// is held. Pass the ticket to <see cref="ReleaseDownloadSlotIfHeld"/> if the wait is cancelled, and the same <see cref="SlotTicket.Key"/>
+    /// to <see cref="ReleaseDownloadSlot"/> when the download finishes.
     /// </summary>
-    /// <param name="key">Identifies the download (the file hash). Pass the same key to <see cref="ReleaseDownloadSlot"/>.</param>
-    public async Task WaitForDownloadSlotAsync(string key, int tier, CancellationToken token, MareSynchronos.PlayerData.Pairs.Pair? pair = null)
+    public SlotTicket WaitForDownloadSlot(string key, int tier, CancellationToken token, MareSynchronos.PlayerData.Pairs.Pair? pair = null)
     {
         lock (_semaphoreModificationLock)
         {
             ApplyTransferLimit(_downloadSemaphore, ref _availableDownloadSlots, ref _downloadSlotsToReclaim, EffectiveDownloadLimit(_mareConfig.Current.ParallelDownloads));
         }
 
-        await _priorityQueue.WaitForSlotAsync(key, tier, token, pair).ConfigureAwait(false);
-        Mediator.Publish(new DownloadLimitChangedMessage());
+        var ticket = _priorityQueue.WaitForSlotAsync(key, tier, token, pair);
+        _ = ticket.Task.ContinueWith(t =>
+        {
+            if (t.IsCompletedSuccessfully) Mediator.Publish(new DownloadLimitChangedMessage());
+        }, TaskScheduler.Default);
+        return ticket;
     }
 
     public int GetTier(DownloadBatchInfo batch) => _priorityQueue.GetTier(batch);
+
+    /// <summary>1.15.6.439: per-file tier (includes the whitelisted-sound boost for sound files).</summary>
+    public int GetTier(MareSynchronos.PlayerData.Pairs.Pair? pair, string? fileHash) => _priorityQueue.GetTier(pair, fileHash);
 
     /// <summary>
     /// The speed limit in bytes per second for the download with this key (same for every tier).

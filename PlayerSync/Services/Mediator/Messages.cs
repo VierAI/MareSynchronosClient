@@ -69,8 +69,10 @@ public record HaltScanMessage(string Source) : MessageBase;
 public record ResumeScanMessage(string Source) : MessageBase;
 public record NotificationMessage
     (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null, string? UpdatedStageFilename = null, string? UpdatedStageId = null, Pair? Pair = null, string? PlayerLinkName = null, string? PlayerIdent = null) : MessageBase; // 1414: Pair = player link in chat; 1417: name/ident for players who are not pairs
-public record ReapplyCachedPairDataMessage(Pair Pair, bool Force = true) : MessageBase;
-public record TextureCapReadyMessage(string Uid) : MessageBase;
+// 1.15.6.426: Caller names who asked (logged at INF for forced ones); Light = no mods/redraw when unchanged; CapRefresh = capped files only.
+public record ReapplyCachedPairDataMessage(Pair Pair, bool Force = true, string Caller = "", bool Light = false, bool CapRefresh = false) : MessageBase;
+// 1.15.6.426: which parts changed (gear never redraws; body only in "Gear and bodies"); FromSettings = a settings change (no redraw).
+public record TextureCapReadyMessage(string Uid, bool GearChanged = true, bool BodyChanged = false, bool FromSettings = false) : MessageBase;
 public record PSyncRestoreKeptPairDataMessage(Pair Pair) : MessageBase; // 1.15.6.219: re-apply after a reconnect (1.15.6.220: data taken from the stash by the handler)
 public record OpenSettingsGameUiMessage : MessageBase;
 public record CreateCacheForObjectMessage(GameObjectHandler ObjectToCreateFor) : SameThreadMessage;
@@ -85,7 +87,13 @@ public record FrameworkCharactersChangedMessage(IReadOnlyList<FrameworkCharacter
 public record HubReconnectingMessage(Exception? Exception) : SameThreadMessage;
 public record HubReconnectedMessage(string? Arg) : SameThreadMessage;
 public record HubClosedMessage(Exception? Exception) : SameThreadMessage;
-public record DownloadBatchInfo(string DisplayName, string DisplayType, GameObjectHandler? GameObject, Pair? Pair = null);
+public record DownloadBatchInfo(string DisplayName, string DisplayType, GameObjectHandler? GameObject, Pair? Pair = null)
+{
+    // 1.15.6.428: unique per constructed batch so two concurrent downloads for the same pair do not collide in the ledger or overlay.
+    public long BatchId { get; } = Interlocked.Increment(ref NextBatchId);
+    private static long NextBatchId;
+}
+
 public record DownloadStartedMessage(DownloadBatchInfo BatchInfo, ConcurrentDictionary<string, FileDownloadStatus> DownloadStatus) : MessageBase;
 public record DownloadFinishedMessage(DownloadBatchInfo BatchInfo) : MessageBase;
 public record UiToggleMessage(Type UiType) : MessageBase;

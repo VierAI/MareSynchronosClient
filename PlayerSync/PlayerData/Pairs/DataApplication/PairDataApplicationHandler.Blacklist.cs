@@ -38,6 +38,42 @@ public sealed partial class PairDataApplicationHandler
         lock (_forkDebounceLock) _psyncStripSigPending = sig;
     }
 
+    /// <summary>1.15.6.425: the blacklist strip applies to this pair (auto-mute blacklisted on, not overridden by a hand unmute).</summary>
+    public bool PSyncBlacklistStripIsActive() => PSyncBlacklistStripActive();
+
+    /// <summary>1.15.6.425: every sound this pair can play: their own synced .scd files (received data), the ones their .tmb/.pap/.avfx
+    /// reference, and observed VFX sounds. Framework thread (the observed set is framework-thread only).</summary>
+    public List<string> PSyncSoundPathsForBlacklist()
+    {
+        var all = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (PSyncReceivedScdPaths is { } received) all.UnionWith(received);
+        if (PSyncReferencedScdPaths is { } referenced) all.UnionWith(referenced);
+        all.UnionWith(_psyncObservedForeignScd);
+        return [.. all];
+    }
+
+    /// <summary>1.15.6.425: a blacklist edit newly blocks a sound this pair may be playing. A redirect or a strip only affects the next
+    /// load; a sound that is already playing (a loop) keeps going until the character is redrawn. Arms a full forced reapply
+    /// (no duplicate-apply skip) that ends in a redraw, so the playing sound stops now.
+    /// 1.15.6.426 (425 audit I-3): its own redraw flag, cleared with the user reapply flags when the reapply stops early.</summary>
+    public void PSyncArmBlacklistSilence()
+    {
+        PSyncSupersedeSoundOnlyFallback();
+        Interlocked.Exchange(ref _forkBypassDebounceOnce, 1);
+        Interlocked.Exchange(ref _psyncSilenceRedrawOnce, 1);
+    }
+
+    /// <summary>1.15.6.424: the strip signature of the data that is applied now (null before the first apply).</summary>
+    public string? PSyncAppliedStripSignature
+    {
+        get { lock (_forkDebounceLock) return _psyncStripSigApplied; }
+    }
+
+    /// <summary>1.15.6.424: this path was removed from the applied data and is still blacklisted under the current filter and
+    /// option (a whitelist edit or a hand unmute not yet reapplied does not count): a load of it plays nothing.</summary>
+    public bool PSyncIsStrippedPath(string gamePath)
+        => PSyncBlacklistStripActive() && PSyncIsBlacklistedScd(gamePath) && StrippedSounds.IsStripped(PSyncAppliedStripSignature, gamePath);
+
     /// <summary>True when a blacklist/whitelist edit or the auto-mute option changed which of this pair's sounds are stripped.</summary>
     public bool PSyncBlacklistStripOutdated()
     {

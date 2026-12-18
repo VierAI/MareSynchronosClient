@@ -60,7 +60,7 @@ public static class PSyncCrowd
     public static int TierOf(Pair pair) => DownloadPriorityQueue.Instance?.GetTier(pair) ?? PriorityTiers.Everyone;
 
     /// <summary>Not drawn + tier 3-4: downloads and applies wait until the game draws them. Tiers 0-2 pre-fetch anyway.</summary>
-    public static bool DefersForNotDrawn(Pair pair) => IsNotDrawn(pair.UserData.UID) && TierOf(pair) >= PriorityTiers.DirectSync;
+    public static bool DefersForNotDrawn(Pair pair) => PriorityTiers.DefersForNotDrawn(IsNotDrawn(pair.UserData.UID), TierOf(pair));
 
     /// <summary>True when nothing may download/apply for this pair right now (blocked, budget hold, or not drawn in tiers 3-4).</summary>
     public static bool HoldsApply(Pair pair)

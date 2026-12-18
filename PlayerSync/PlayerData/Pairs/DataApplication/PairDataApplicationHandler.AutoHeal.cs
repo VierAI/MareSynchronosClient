@@ -252,11 +252,15 @@ public sealed partial class PairDataApplicationHandler
                 _psyncHealRequestedHash = hash;
             }
 
+            if (!Pair.HasCachedData) return;
             Logger.LogInformation("[{applicationId}] PSync auto-fix: {pair} has missing parts ({detail}); reapplying last data with a redraw (try {try}/{max})",
                 applicationId, Pair.PairUIDName, result.Detail, tries + 1, AutoHealMaxTries);
             // Same as Reapply Last Data, without the emote sound restart: skip the duplicate-apply debounce once and redraw.
+            // 1.15.6.440 (V3): full redraw is required to reload missing body/head/legs/face model slots (light reapply skips mods/redraw),
+            // using the reapply-scoped flag so a dropped reapply clears it instead of leaking to a later unrelated apply.
+            PSyncSupersedeSoundOnlyFallback();
             Interlocked.Exchange(ref _forkBypassDebounceOnce, 1);
-            Interlocked.Exchange(ref _redrawOnNextApplication, 1);
+            Interlocked.Exchange(ref _psyncReapplyRedrawOnce, 1);
             Pair.ReapplyCachedData(forced: true);
         }
         catch (OperationCanceledException)

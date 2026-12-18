@@ -21,6 +21,8 @@ namespace MareSynchronos.WebAPI.Files;
 public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 {
     private readonly ConcurrentDictionary<string, FileDownloadStatus> _downloadStatus;
+    // 1.15.6.427 (PFAF-28): batches that announced a start and not yet their end (drained on Dispose so no overlay row is left behind)
+    private readonly BatchLedger<DownloadBatchInfo> _openBatches = new();
     private readonly FileCompactor _fileCompactor;
     private readonly FileCacheManager _fileDbManager;
     private readonly FileTransferOrchestrator _orchestrator;
@@ -137,6 +139,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 Logger.LogDebug("Download batch ({kind}): {hash} -> {gamePaths}", batchInfo.DisplayType, replacement.Hash, string.Join(", ", replacement.GamePaths ?? []));
             }
         }
+        var batchStartTick = Environment.TickCount64;
         var shouldPublishHalt = Interlocked.Increment(ref _downloadHaltRefCount) == 1;
         if (shouldPublishHalt)
             SafePublish(() => Mediator.Publish(new HaltScanMessage(nameof(DownloadFiles))),
@@ -159,7 +162,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
         finally
         {
+            _openBatches.End(batchInfo);
             SafePublish(() => Mediator.Publish(new DownloadFinishedMessage(batchInfo)), "DownloadFinishedMessage");
+            // 1.15.6.428 (LOW-2): INF names the pair by alias or UID, or the batch type (never a character name). Empty batches stay at Debug.
+            var who = DownloadRowRules.LogWho(batchInfo.Pair?.UserData.AliasOrUID, batchInfo.DisplayType);
+            var ms = Environment.TickCount64 - batchStartTick;
+            var n = fileReplacementDto.Count;
+            if (DownloadRowRules.LogEndAtInfo(n))
+                Logger.LogInformation("Download batch finished for {pair}: {count} file(s) in {ms} ms", who, n, ms);
+            else
+                Logger.LogDebug("Download batch finished for {pair}: {count} file(s) in {ms} ms", who, n, ms);
+            Logger.LogDebug("Download batch finished name={name} type={type} files={count}", batchInfo.DisplayName, batchInfo.DisplayType, n);
 
             var newCount = Interlocked.Decrement(ref _downloadHaltRefCount);
             if (newCount == 0)
@@ -181,6 +194,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     protected override void Dispose(bool disposing)
     {
+        // 1.15.6.427 (PFAF-28): a batch still open when the manager goes away (reconnect, server change) gets its finished message.
+        foreach (var open in _openBatches.Drain())
+        {
+            Logger.LogInformation("Download batch of {pair} ended with the download manager", DownloadRowRules.LogWho(open.Pair?.UserData.AliasOrUID, open.DisplayType));
+            Logger.LogDebug("Download batch of {pair} ({name}) ended with the download manager", DownloadRowRules.LogWho(open.Pair?.UserData.AliasOrUID, open.DisplayType), open.DisplayName);
+            SafePublish(() => Mediator.Publish(new DownloadFinishedMessage(open)), "DownloadFinishedMessage(dispose)");
+        }
         ClearDownload();
         lock (_downloadInfoLock)
         {
@@ -212,7 +232,11 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     private const long InMemoryBudget = 192L * 1024 * 1024;
     private const int MaxHttpRetries = 2;
     private static long s_inMemoryBytes;
-    private static readonly SemaphoreSlim s_finalizeGate = new(LowPriorityFile.IsWine ? WineWriteConcurrency : 3);
+    // 1.15.6.434: PC finalize concurrency scales with cores (Wine stays at 1). See DownloadFinalizeRules.Concurrency.
+    // 1.15.6.439: tier-ordered gate so priority players do not wait behind lower-tier batches at finalize.
+    private static readonly TieredGate s_finalizeGate = new(DownloadFinalizeRules.Concurrency(LowPriorityFile.IsWine, Environment.ProcessorCount));
+    // 1.15.6.437: decompressed bytes waiting for their cache write; unpacking pauses at the cap (see FinalizePipeline).
+    private static readonly ByteBudget s_writeBudget = new(DownloadFinalizeRules.MaxPendingWriteBytes);
 
     // 1.15.5.1226: Wine only. Big bursts (60-108 files from several players at once) still bunched up their file starts across
     // batches, so new transfers are capped for the whole plugin: at most WineMaxFileStartsPerSecond in any rolling second and
@@ -371,7 +395,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             foreach (var value in header.Value)
             {
-                headersBuilder.AppendLine($"\"{header.Key}\": \"{value}\"");
+                // 1.15.6.440 (P1): never dump raw Authorization/Cookie header values to logs.
+                headersBuilder.AppendLine($"\"{header.Key}\": \"{MareSynchronos.WebAPI.SignalR.TokenRedaction.RedactHeaderValue(header.Key, value)}\"");
             }
         }
         headersBuilder.AppendLine("RequestMessage.Headers:");
@@ -379,7 +404,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         {
             foreach (var value in header.Value)
             {
-                headersBuilder.AppendLine($"\"{header.Key}\": \"{value}\"");
+                headersBuilder.AppendLine($"\"{header.Key}\": \"{MareSynchronos.WebAPI.SignalR.TokenRedaction.RedactHeaderValue(header.Key, value)}\"");
             }
         }
         if (response.RequestMessage.Content != null)
@@ -389,7 +414,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             {
                 foreach (var value in header.Value)
                 {
-                    headersBuilder.AppendLine($"\"{header.Key}\": \"{value}\"");
+                    headersBuilder.AppendLine($"\"{header.Key}\": \"{MareSynchronos.WebAPI.SignalR.TokenRedaction.RedactHeaderValue(header.Key, value)}\"");
                 }
             }
         }
@@ -414,6 +439,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     private async Task<HttpResponseMessage> SendDownloadRequestAsync(Uri requestUrl, string fileHash, CancellationToken ct, bool withToken)
     {
+        // 1.15.6.440 (R3): redact query strings/userinfo from all download URL logs and cap HTTP error bodies at 512 chars.
+        var safeUrl = MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(requestUrl);
         for (int attempt = 0; ; attempt++)
         {
             HttpResponseMessage? response = null;
@@ -424,15 +451,16 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 if (!response.IsSuccessStatusCode)
                 {
                     // Dump some helpful debugging info
-                    string responseText = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                    Logger.LogWarning("Unsuccessful status code for {requestUrl} is {statusCode}, request headers: \n{headers}\n, response text: \n\"{responseText}\"", requestUrl, response.StatusCode, BuildHeaderDump(response), responseText);
+                    string responseText = MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.TruncateForLog(
+                        await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                    Logger.LogWarning("Unsuccessful status code for {requestUrl} is {statusCode}, request headers: \n{headers}\n, response text: \n\"{responseText}\"", safeUrl, response.StatusCode, BuildHeaderDump(response), responseText);
 
                     // Raise an exception etc
                     response.EnsureSuccessStatusCode();
                 }
                 else if (Logger.IsEnabled(LogLevel.Debug))
                 {
-                    Logger.LogDebug("Successful response for {requestUrl} is {statusCode}, request headers: \n{headers}", requestUrl, response.StatusCode, BuildHeaderDump(response));
+                    Logger.LogDebug("Successful response for {requestUrl} is {statusCode}, request headers: \n{headers}", safeUrl, response.StatusCode, BuildHeaderDump(response));
                 }
 
                 return response;
@@ -440,13 +468,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             catch (HttpRequestException ex)
             {
                 response?.Dispose();
-                Logger.LogWarning(ex, "Error during download of {requestUrl}, HttpStatusCode: {code}", requestUrl, ex.StatusCode);
+                Logger.LogWarning(ex, "Error during download of {requestUrl}, HttpStatusCode: {code}", safeUrl, ex.StatusCode);
                 if (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Unauthorized)
                 {
                     if (ex.StatusCode is HttpStatusCode.NotFound)
                         await ReportFileMissing(fileHash, ct).ConfigureAwait(false);
 
-                    throw new InvalidDataException($"Http error {ex.StatusCode} (cancelled: {ct.IsCancellationRequested}): {requestUrl}", ex);
+                    throw new InvalidDataException($"Http error {ex.StatusCode} (cancelled: {ct.IsCancellationRequested}): {safeUrl}", ex);
                 }
 
                 // 1225: a server error, timeout or rate limit (or a dropped connection before any body byte) is retried
@@ -523,7 +551,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     throw new InvalidDataException($"Download of {fileHash} ended early: {offset} of {memory.Length} bytes");
                 }
 
-                Logger.LogDebug("{requestUrl} downloaded to memory ({bytes} bytes)", requestUrl, memory.Length);
+                Logger.LogDebug("{requestUrl} downloaded to memory ({bytes} bytes)", MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(requestUrl), memory.Length);
                 return new DownloadedPayload { Memory = memory, ReservedBytes = reserved };
             }
 
@@ -549,7 +577,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 ArrayPool<byte>.Shared.Return(buffer);
             }
 
-            Logger.LogDebug("{requestUrl} downloaded to {tempPath}", requestUrl, tempFilename);
+            Logger.LogDebug("{requestUrl} downloaded to {tempPath}", MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(requestUrl), tempFilename);
             return new DownloadedPayload { TempFile = tempFilename };
         }
         catch (Exception ex)
@@ -589,6 +617,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
     // 1.15.5.1403 DownloadPipeline legacy: the 1224 transfer (temp file only, no HTTP retry), verbatim.
     private async Task DownloadFileThrottledLegacy(Uri requestUrl, string destinationFilename, string fileHash, IProgress<long> progress, DownloadDataCallback? callback, CancellationToken ct, bool withToken = true)
     {
+        // 1.15.6.440 (R3): redact query strings/userinfo from all download URL logs and cap HTTP error bodies at 512 chars.
+        var safeUrl = MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(requestUrl);
         HttpResponseMessage response = null!;
         long usageBytes = 0; // 1211: added to the usage graph once, when this transfer ends or is cancelled
         try
@@ -603,7 +633,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 {
                     foreach (var value in header.Value)
                     {
-                        headersBuilder.AppendLine($"\"{header.Key}\": \"{value}\"");
+                        headersBuilder.AppendLine($"\"{header.Key}\": \"{MareSynchronos.WebAPI.SignalR.TokenRedaction.RedactHeaderValue(header.Key, value)}\"");
                     }
                 }
                 headersBuilder.AppendLine("RequestMessage.Headers:");
@@ -611,7 +641,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                 {
                     foreach (var value in header.Value)
                     {
-                        headersBuilder.AppendLine($"\"{header.Key}\": \"{value}\"");
+                        headersBuilder.AppendLine($"\"{header.Key}\": \"{MareSynchronos.WebAPI.SignalR.TokenRedaction.RedactHeaderValue(header.Key, value)}\"");
                     }
                 }
                 if (response.RequestMessage.Content != null)
@@ -621,7 +651,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     {
                         foreach (var value in header.Value)
                         {
-                            headersBuilder.AppendLine($"\"{header.Key}\": \"{value}\"");
+                            headersBuilder.AppendLine($"\"{header.Key}\": \"{MareSynchronos.WebAPI.SignalR.TokenRedaction.RedactHeaderValue(header.Key, value)}\"");
                         }
                     }
                 }
@@ -646,26 +676,27 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             if (!response.IsSuccessStatusCode)
             {
                 // Dump some helpful debugging info
-                string responseText = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                Logger.LogWarning("Unsuccessful status code for {requestUrl} is {statusCode}, request headers: \n{headers}\n, response text: \n\"{responseText}\"", requestUrl, response.StatusCode, headersBuilder.ToString(), responseText);
+                string responseText = MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.TruncateForLog(
+                    await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+                Logger.LogWarning("Unsuccessful status code for {requestUrl} is {statusCode}, request headers: \n{headers}\n, response text: \n\"{responseText}\"", safeUrl, response.StatusCode, headersBuilder.ToString(), responseText);
 
                 // Raise an exception etc
                 response.EnsureSuccessStatusCode();
             }
             else
             {
-                Logger.LogDebug("Successful response for {requestUrl} is {statusCode}, request headers: \n{headers}", requestUrl, response.StatusCode, headersBuilder.ToString());
+                Logger.LogDebug("Successful response for {requestUrl} is {statusCode}, request headers: \n{headers}", safeUrl, response.StatusCode, headersBuilder.ToString());
             }
         }
         catch (HttpRequestException ex)
         {
-            Logger.LogWarning(ex, "Error during download of {requestUrl}, HttpStatusCode: {code}", requestUrl, ex.StatusCode);
+            Logger.LogWarning(ex, "Error during download of {requestUrl}, HttpStatusCode: {code}", safeUrl, ex.StatusCode);
             if (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Unauthorized)
             {
                 if (ex.StatusCode is HttpStatusCode.NotFound)
                     await ReportFileMissing(fileHash, ct).ConfigureAwait(false);
 
-                throw new InvalidDataException($"Http error {ex.StatusCode} (cancelled: {ct.IsCancellationRequested}): {requestUrl}", ex);
+                throw new InvalidDataException($"Http error {ex.StatusCode} (cancelled: {ct.IsCancellationRequested}): {safeUrl}", ex);
             }
 
             throw;
@@ -705,7 +736,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     usageBytes += bytesRead;
                 }
 
-                Logger.LogDebug("{requestUrl} downloaded to {tempPath}", requestUrl, destinationFilename);
+                Logger.LogDebug("{requestUrl} downloaded to {tempPath}", safeUrl, destinationFilename);
             }
         }
         catch (OperationCanceledException)
@@ -895,12 +926,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
         Logger.LogInformation("Downloading {direct} files directly.", directDownloads.Count);
 
+        _openBatches.Begin(batchInfo);
         Mediator.Publish(new DownloadStartedMessage(batchInfo, _downloadStatus));
 
         // Fork: priority tier of this batch (UID list, in-game friends, direct syncs, everyone else)
         var batchTier = _orchestrator.GetTier(batchInfo);
-        Logger.LogInformation("Priority tier {tier} ({tierName}) for {name} ({uid}): {count} file(s)", batchTier, PriorityTiers.Name(batchTier),
-            batchInfo.DisplayName, batchInfo.Pair?.UserData.AliasOrUID ?? "-", directDownloads.Count);
+        // 1.15.6.429 (audit 115673 LOW): INF names the pair by alias or UID, or the batch type (never a character name).
+        var tierWho = DownloadRowRules.LogWho(batchInfo.Pair?.UserData.AliasOrUID, batchInfo.DisplayType);
+        Logger.LogInformation("Priority tier {tier} ({tierName}) for {pair}: {count} file(s)", batchTier, PriorityTiers.Name(batchTier),
+            tierWho, directDownloads.Count);
+        Logger.LogDebug("Priority tier {tier} ({tierName}) for {pair} ({name}): {count} file(s)", batchTier, PriorityTiers.Name(batchTier),
+            tierWho, batchInfo.DisplayName, directDownloads.Count);
 
         // 1225: one lookup table instead of a linear search over every replacement for each file (new pipeline only).
         Dictionary<string, FileReplacementData>? replacementByDownloadHash = null;
@@ -968,14 +1004,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                         return;
                     }
 
-                    try
-                    {
-                        statusCallback.Invoke(DownloadStatus.WaitingForSlot);
-                        await _orchestrator.WaitForDownloadSlotAsync(directDownload.Hash, batchTier, transferToken, batchInfo.Pair).ConfigureAwait(false);
-                    }
+                    statusCallback.Invoke(DownloadStatus.WaitingForSlot);
+                    var slot = _orchestrator.WaitForDownloadSlot(directDownload.Hash, batchTier, transferToken, batchInfo.Pair);
+                    try { await slot.Task.ConfigureAwait(false); }
                     catch (OperationCanceledException)
                     {
                         Logger.LogDebug("{hash}: Detected cancellation of file queued for direct download, canceling.", directDownload.Hash);
+                        // 1.15.6.428: only this waiter; a later download of the same hash keeps its slot
+                        _orchestrator.ReleaseDownloadSlotIfHeld(slot);
                         RemoveDownload(directDownload);
                         return;
                     }
@@ -1004,12 +1040,22 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                                 }
                             };
                         }
+                        // 1.15.6.440 (P4): validate server-supplied download URL (https + non-private unless configured server shares the exception).
+                        if (!MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.TryValidateDownloadUrl(directDownload.DirectDownloadUrl, _orchestrator.ConfiguredServiceUri, out var downloadUri, out var urlReason))
+                        {
+                            Logger.LogWarning("{hash}: Rejected direct download URL {url}: {reason}",
+                                directDownload.Hash, MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(directDownload.DirectDownloadUrl), urlReason);
+                            _orchestrator.ReleaseDownloadSlot(directDownload.Hash);
+                            DeleteTemporaryDownloadFile(tempFilename);
+                            RemoveDownload(directDownload);
+                            return;
+                        }
 #if DEBUG
-                        Logger.LogDebug("Beginning direct download of {hash} from {url} with key {key}", directDownload.Hash, directDownload.DirectDownloadUrl!, directDownload.MungeKey ?? "<none>");
+                        Logger.LogDebug("Beginning direct download of {hash} from {url} with key {key}", directDownload.Hash, MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(directDownload.DirectDownloadUrl), directDownload.MungeKey ?? "<none>");
 #else
-                        Logger.LogDebug("Beginning direct download of {hash} from {url}", directDownload.Hash, directDownload.DirectDownloadUrl!);
+                        Logger.LogDebug("Beginning direct download of {hash} from {url}", directDownload.Hash, MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(directDownload.DirectDownloadUrl));
 #endif
-                        payload = await DownloadFileThrottled(new Uri(directDownload.DirectDownloadUrl!), tempFilename, directDownload.Hash, progress, munge, transferToken, withToken: false).ConfigureAwait(false);
+                        payload = await DownloadFileThrottled(downloadUri!, tempFilename, directDownload.Hash, progress, munge, transferToken, withToken: false).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException ex)
                     {
@@ -1056,10 +1102,12 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                             return;
                         }
                         var finalFilename = _fileDbManager.GetCacheFilePath(directDownload.Hash, fileExtension);
+                        var finalizeTier = Math.Min(batchTier, _orchestrator.GetTier(batchInfo.Pair, directDownload.Hash));
                         Logger.LogDebug("Decompressing direct download {hash} to {finalFile}", directDownload.Hash, finalFilename);
-                        var stored = await Task.Run(() => DecompressVerifyAndWriteAsync(directDownload, payload, finalFilename, origin, fileExtension, batchInfo), CancellationToken.None).ConfigureAwait(false);
+                        var stored = await Task.Run(() => DecompressVerifyAndWriteAsync(directDownload, payload, finalFilename, origin, fileExtension, batchInfo, finalizeTier), CancellationToken.None).ConfigureAwait(false);
                         if (stored != null && await PersistFileToStorageAsync(directDownload.Hash, finalFilename, stored.Value.Size, stored.Value.LastWriteUtc).ConfigureAwait(false))
                         {
+                            statusCallback.Invoke(DownloadStatus.Finalized);
                             Logger.LogDebug("Finished direct download of {hash}.", directDownload.Hash);
                         }
                     }
@@ -1071,7 +1119,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     }
                     catch (Exception ex)
                     {
-                        Logger.LogError(ex, "Exception downloading {hash} from {url}", directDownload.Hash, directDownload.DirectDownloadUrl!);
+                        Logger.LogError(ex, "Exception downloading {hash} from {url}", directDownload.Hash, MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(directDownload.DirectDownloadUrl));
                     }
                     finally
                     {
@@ -1106,14 +1154,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             return;
         }
 
-        try
-        {
-            statusCallback.Invoke(DownloadStatus.WaitingForSlot);
-            await _orchestrator.WaitForDownloadSlotAsync(directDownload.Hash, batchTier, token, batchInfo.Pair).ConfigureAwait(false);
-        }
+        statusCallback.Invoke(DownloadStatus.WaitingForSlot);
+        var slot = _orchestrator.WaitForDownloadSlot(directDownload.Hash, batchTier, token, batchInfo.Pair);
+        try { await slot.Task.ConfigureAwait(false); }
         catch (OperationCanceledException)
         {
             Logger.LogDebug("{hash}: Detected cancellation of file queued for direct download, canceling.", directDownload.Hash);
+            // 1.15.6.428: only this waiter; a later download of the same hash keeps its slot
+            _orchestrator.ReleaseDownloadSlotIfHeld(slot);
             RemoveDownload(directDownload);
             return;
         }
@@ -1141,12 +1189,22 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
                     }
                 };
             }
+            // 1.15.6.440 (P4): validate server-supplied download URL on legacy path too.
+            if (!MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.TryValidateDownloadUrl(directDownload.DirectDownloadUrl, _orchestrator.ConfiguredServiceUri, out var legacyDownloadUri, out var legacyUrlReason))
+            {
+                Logger.LogWarning("{hash}: Rejected direct download URL {url}: {reason}",
+                    directDownload.Hash, MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(directDownload.DirectDownloadUrl), legacyUrlReason);
+                _orchestrator.ReleaseDownloadSlot(directDownload.Hash);
+                DeleteTemporaryDownloadFile(tempFilename);
+                RemoveDownload(directDownload);
+                return;
+            }
 #if DEBUG
-            Logger.LogDebug("Beginning direct download of {hash} from {url} with key {key}", directDownload.Hash, directDownload.DirectDownloadUrl!, directDownload.MungeKey ?? "<none>");
+            Logger.LogDebug("Beginning direct download of {hash} from {url} with key {key}", directDownload.Hash, MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(directDownload.DirectDownloadUrl), directDownload.MungeKey ?? "<none>");
 #else
-            Logger.LogDebug("Beginning direct download of {hash} from {url}", directDownload.Hash, directDownload.DirectDownloadUrl!);
+            Logger.LogDebug("Beginning direct download of {hash} from {url}", directDownload.Hash, MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(directDownload.DirectDownloadUrl));
 #endif
-            await DownloadFileThrottledLegacy(new Uri(directDownload.DirectDownloadUrl!), tempFilename, directDownload.Hash, progress, munge, token, withToken: false).ConfigureAwait(false);
+            await DownloadFileThrottledLegacy(legacyDownloadUri!, tempFilename, directDownload.Hash, progress, munge, token, withToken: false).ConfigureAwait(false);
         }
         catch (OperationCanceledException ex)
         {
@@ -1188,7 +1246,17 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             var finalFilename = _fileDbManager.GetCacheFilePath(directDownload.Hash, fileExtension);
             Logger.LogDebug("Decompressing direct download {hash} from {compressedFile} to {finalFile}", directDownload.Hash, tempFilename, finalFilename);
             byte[] compressedBytes = await LowPriorityFile.ReadAllBytesAsync(tempFilename, CancellationToken.None).ConfigureAwait(false);
-            var decompressedBytes = LZ4Wrapper.Unwrap(compressedBytes);
+            byte[] decompressedBytes;
+            try
+            {
+                // 1.15.6.440 (P3): cap LZ4 decompressed size before allocating.
+                decompressedBytes = SafeLz4.UnwrapBounded(compressedBytes, directDownload.TotalRaw);
+            }
+            catch (Lz4SizeLimitExceededException ex)
+            {
+                Logger.LogWarning("Rejected oversized LZ4 payload for {hash}: {declared} bytes exceeds limit {limit}", directDownload.Hash, ex.DeclaredOrReadBytes, ex.MaxAllowedBytes);
+                return;
+            }
             var downloadedHash = Convert.ToHexString(SHA1.HashData(decompressedBytes));
             if (!string.Equals(downloadedHash, directDownload.Hash, StringComparison.OrdinalIgnoreCase))
             {
@@ -1204,6 +1272,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
             await _fileCompactor.WriteAllBytesAsync(finalFilename, decompressedBytes, CancellationToken.None).ConfigureAwait(false);
             if (await PersistFileToStorageLegacyAsync(downloadedHash, finalFilename, CancellationToken.None).ConfigureAwait(false))
             {
+                statusCallback.Invoke(DownloadStatus.Finalized);
                 Logger.LogDebug("Finished direct download of {hash}.", directDownload.Hash);
             }
         }
@@ -1215,7 +1284,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Exception downloading {hash} from {url}", directDownload.Hash, directDownload.DirectDownloadUrl!);
+            Logger.LogError(ex, "Exception downloading {hash} from {url}", directDownload.Hash, MareSynchronos.WebAPI.SignalR.NetworkUrlValidation.RedactUrlForLog(directDownload.DirectDownloadUrl));
         }
         finally
         {
@@ -1226,61 +1295,97 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase
 
     /// <summary>
     /// 1225: decompress, hash check, safety check and the cache write as one step behind a small gate
-    /// (1 at a time under Wine, 3 elsewhere), always on a pool thread. Returns the size and last-write time
+    /// (1 at a time under Wine, scaled on PC), always on a pool thread. Returns the size and last-write time
     /// stamped on the file, or null when the file was blocked.
     /// </summary>
-    private async Task<(long Size, DateTime LastWriteUtc)?> DecompressVerifyAndWriteAsync(DownloadFileTransfer directDownload, DownloadedPayload payload, string finalFilename, string origin, string fileExtension, DownloadBatchInfo batchInfo)
+    private async Task<(long Size, DateTime LastWriteUtc)?> DecompressVerifyAndWriteAsync(DownloadFileTransfer directDownload, DownloadedPayload payload, string finalFilename, string origin, string fileExtension, DownloadBatchInfo batchInfo, int tier = PriorityTiers.Everyone)
     {
+        // 1.15.6.437: the gate covers read + unpack + hash only (PC); the cache write runs on the write pool after the gate is
+        // released, and its bytes count against s_writeBudget until it is over. Wine/Mac holds the gate through the paced write.
+        byte[]? compressedBytes = null;
         var gateWait = System.Diagnostics.Stopwatch.StartNew();
-        await s_finalizeGate.WaitAsync().ConfigureAwait(false);
-        if (LowPriorityFile.IsWine)
-        {
-            var waited = gateWait.ElapsedMilliseconds;
-            long prev;
-            while (waited > (prev = Interlocked.Read(ref _wineWriteMaxGateWaitMs)) && Interlocked.CompareExchange(ref _wineWriteMaxGateWaitMs, waited, prev) != prev) { }
-        }
-        try
-        {
-            byte[] compressedBytes = payload.Memory ?? await LowPriorityFile.ReadAllBytesAsync(payload.TempFile!, CancellationToken.None).ConfigureAwait(false);
-            var decompressedBytes = LZ4Wrapper.Unwrap(compressedBytes);
-            compressedBytes = null!;
-            payload.ReleaseReservation();
-            var downloadedHash = Convert.ToHexString(SHA1.HashData(decompressedBytes));
-            if (!string.Equals(downloadedHash, directDownload.Hash, StringComparison.OrdinalIgnoreCase))
+        double budgetWaitMs = 0, gateWaitMs = 0, writeQueueWaitMs = 0, writeMs = 0;
+        var result = await FinalizePipeline.RunAsync<byte[], (long Size, DateTime LastWriteUtc)>(
+            s_finalizeGate, s_writeBudget, DownloadFinalizeRules.ReleaseGateBeforeWrite(LowPriorityFile.IsWine),
+            load: async () =>
             {
-                throw new InvalidDataException($"Downloaded file hash mismatch: expected {directDownload.Hash}, got {downloadedHash}");
-            }
-            if (MareSynchronos.Services.PSyncFileSafety.LooksExecutable(decompressedBytes))
+                if (LowPriorityFile.IsWine)
+                {
+                    var waited = gateWait.ElapsedMilliseconds;
+                    long prev;
+                    while (waited > (prev = Interlocked.Read(ref _wineWriteMaxGateWaitMs)) && Interlocked.CompareExchange(ref _wineWriteMaxGateWaitMs, waited, prev) != prev) { }
+                }
+                compressedBytes = payload.Memory ?? await LowPriorityFile.ReadAllBytesAsync(payload.TempFile!, CancellationToken.None).ConfigureAwait(false);
+            },
+            unpack: () =>
             {
-                Logger.LogWarning("PSync file safety: BLOCKED {hash} from {origin} for {pair}: content looks like a program or archive, not a '.{ext}' game file",
-                    directDownload.Hash, origin, batchInfo.Pair?.UserData.AliasOrUID ?? "unknown", fileExtension);
-                PSyncForbid(directDownload);
-                return null;
-            }
-
-            var creationUtc = RandomDayInThePast();
-            var lastWriteUtc = RandomDayInThePast();
-            var writeTimer = System.Diagnostics.Stopwatch.StartNew();
-            await _fileCompactor.WriteAllBytesWithTimesAsync(finalFilename, decompressedBytes, creationUtc, DateTime.UtcNow, lastWriteUtc, CancellationToken.None).ConfigureAwait(false);
-            var size = decompressedBytes.LongLength;
-            decompressedBytes = null!;
-            if (LowPriorityFile.IsWine)
+                byte[] decompressedBytes;
+                try
+                {
+                    // 1.15.6.440 (P3): cap LZ4 decompressed size (expected raw size when known, hard 512 MiB cap otherwise) before allocating.
+                    decompressedBytes = SafeLz4.UnwrapBounded(compressedBytes!, directDownload.TotalRaw);
+                }
+                catch (Lz4SizeLimitExceededException ex)
+                {
+                    compressedBytes = null;
+                    payload.ReleaseReservation();
+                    Logger.LogWarning("Rejected oversized LZ4 payload for {hash}: {declared} bytes exceeds limit {limit}",
+                        directDownload.Hash, ex.DeclaredOrReadBytes, ex.MaxAllowedBytes);
+                    return null;
+                }
+                compressedBytes = null;
+                payload.ReleaseReservation();
+                var downloadedHash = Convert.ToHexString(SHA1.HashData(decompressedBytes));
+                if (!string.Equals(downloadedHash, directDownload.Hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException($"Downloaded file hash mismatch: expected {directDownload.Hash}, got {downloadedHash}");
+                }
+                if (MareSynchronos.Services.PSyncFileSafety.LooksExecutable(decompressedBytes))
+                {
+                    Logger.LogWarning("PSync file safety: BLOCKED {hash} from {origin} for {pair}: content looks like a program or archive, not a '.{ext}' game file",
+                        directDownload.Hash, origin, batchInfo.Pair?.UserData.AliasOrUID ?? "unknown", fileExtension);
+                    PSyncForbid(directDownload);
+                    return null;
+                }
+                return decompressedBytes;
+            },
+            sizeOf: bytes => bytes.LongLength,
+            write: async bytes =>
             {
-                // 1.15.5.1426: pace while still holding the gate, so the next file waits: at least WineWriteGapMs, and the
-                // write plus the pause together take no less than size / WineWriteBytesPerSecond.
-                var budgetMs = (long)Math.Ceiling(size * 1000.0 / WineWriteBytesPerSecond);
-                var pauseMs = Math.Max(WineWriteGapMs, budgetMs - writeTimer.ElapsedMilliseconds);
-                await Task.Delay(TimeSpan.FromMilliseconds(pauseMs)).ConfigureAwait(false);
-                Interlocked.Increment(ref _wineWriteFiles);
-                Interlocked.Add(ref _wineWriteBytes, size);
-                Interlocked.Add(ref _wineWritePacedMs, pauseMs);
-            }
-            return (size, lastWriteUtc);
-        }
-        finally
+                var creationUtc = RandomDayInThePast();
+                var lastWriteUtc = RandomDayInThePast();
+                var writeTimer = System.Diagnostics.Stopwatch.StartNew();
+                var writeResult = await _fileCompactor.WriteAllBytesWithTimesAsync(finalFilename, bytes, creationUtc, DateTime.UtcNow, lastWriteUtc, CancellationToken.None, tier).ConfigureAwait(false);
+                writeQueueWaitMs = writeResult.QueueWaitMs;
+                writeMs = writeResult.WriteMs;
+                var size = bytes.LongLength;
+                if (LowPriorityFile.IsWine)
+                {
+                    // 1.15.5.1426: pace while still holding the gate, so the next file waits: at least WineWriteGapMs, and the
+                    // write plus the pause together take no less than size / WineWriteBytesPerSecond.
+                    var budgetMs = (long)Math.Ceiling(size * 1000.0 / WineWriteBytesPerSecond);
+                    var pauseMs = Math.Max(WineWriteGapMs, budgetMs - writeTimer.ElapsedMilliseconds);
+                    await Task.Delay(TimeSpan.FromMilliseconds(pauseMs)).ConfigureAwait(false);
+                    Interlocked.Increment(ref _wineWriteFiles);
+                    Interlocked.Add(ref _wineWriteBytes, size);
+                    Interlocked.Add(ref _wineWritePacedMs, pauseMs);
+                }
+                // 1.15.6.440 (A2): return the actual written LastWriteUtc (from leader on dedupe join), not the joiner's unused random date.
+                return (size, writeResult.LastWriteUtc);
+            },
+            tier: tier,
+            estimatedBytes: directDownload.TotalRaw > 0 ? directDownload.TotalRaw : 0,
+            onWaitsMeasured: (bMs, gMs) => { budgetWaitMs = bMs; gateWaitMs = gMs; }).ConfigureAwait(false);
+        if (result != null)
         {
-            s_finalizeGate.Release();
+            // 1.15.6.440: per-file stage timings at Trace (hash only, no names/paths) + bounded 60 s Information summary.
+            // 1.15.6.441: include priority tier (number + short name) in Trace line and record per-tier wait stats.
+            var clampedTier = Math.Clamp(tier, PriorityTiers.Listed, PriorityTiers.Everyone);
+            Logger.LogTrace("Finalize timings {hash}: tier={tier} ({tierName}) budget={budgetMs:0.0}ms gate={gateMs:0.0}ms queue={queueMs:0.0}ms write={writeMs:0.0}ms",
+                directDownload.Hash, clampedTier, PriorityTiers.ShortName(clampedTier), budgetWaitMs, gateWaitMs, writeQueueWaitMs, writeMs);
+            _fileCompactor.RecordFinalizeTimings(new FinalizeStageSample(budgetWaitMs, gateWaitMs, writeQueueWaitMs, writeMs, clampedTier));
         }
+        return result;
     }
 
     private static DateTime RandomDayInThePast()

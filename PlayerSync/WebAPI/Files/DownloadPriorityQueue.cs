@@ -30,10 +30,12 @@ public sealed class DownloadPriorityQueue
     private readonly InGameFriendService _friends;
     private readonly object _lock = new();
     private readonly List<Waiter> _waiters = [];
-    // Slot holders by key, value = tier of the holder.
+    // Slot holders by key, value = tier of the holder. _holderSeq is the waiter that took the slot (1.15.6.428: identity, not just the hash).
     private readonly Dictionary<string, int> _holders = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<Pair>> _holderPairs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _holderSeq = new(StringComparer.Ordinal);
     private Func<bool> _tryAcquireSlot = () => false;
+    private Action _releaseSlot = () => { };
     private long _sequence;
     // Club fix: longest slot wait per player UID since the last completed apply (for the "completed in" line). Guarded by _lock.
     private readonly Dictionary<string, long> _waitMs = new(StringComparer.Ordinal);
@@ -47,6 +49,12 @@ public sealed class DownloadPriorityQueue
         _friends = friends;
         PriorityWorkGate.TierResolver = GetTier;
         Instance = this;
+        // 1.15.6.425 (424 audit I-2): a whitelist edit changes who has a whitelisted sound: re-tier waiting downloads at once.
+        NoiseFilter.Changed += whitelist =>
+        {
+            if (whitelist && VierAIConfigStore.Current.NoisesPrioritizeWhitelistedSound) Retier("a whitelist edit");
+            if (whitelist && VierAIConfigStore.Current.NoisesPrioritizeWhitelistedSound) PSyncCrowd.RequestBudgetEvaluation();
+        };
     }
 
     /// <summary>Longest download slot wait (ms) for this player since the last call, then resets it.</summary>
@@ -89,6 +97,25 @@ public sealed class DownloadPriorityQueue
     /// <summary>Called once by the orchestrator: tries to take a free slot from the semaphore without waiting.</summary>
     public void SetSlotAcquirer(Func<bool> tryAcquireSlot) => _tryAcquireSlot = tryAcquireSlot;
 
+    /// <summary>1.15.6.427 (PFAF-28): called once by the orchestrator: gives one semaphore slot back (and pumps).</summary>
+    public void SetSlotReleaser(Action releaseSlot) => _releaseSlot = releaseSlot;
+
+    /// <summary>
+    /// 1.15.6.428: forgets this key as a slot holder only when <paramref name="sequence"/> is the waiter that holds it.
+    /// True when it was this waiter (its slot must then be released by the caller, with no key: another download of the same
+    /// file must not be forgotten). A cancelled waiter of a re-queued file therefore does not free the new download's slot.
+    /// </summary>
+    public bool TryForgetHolder(string? key, long sequence)
+    {
+        lock (_lock)
+        {
+            if (!SlotHandoff.ForgetIfHolder(_holderSeq, key, sequence)) return false;
+            _holderPairs.Remove(key!);
+            _holderSeq.Remove(key!);
+            return _holders.Remove(key!);
+        }
+    }
+
     private Func<int> _slotLimit = () => 0; // 1.15.6.213: the effective download limit (total slots)
 
     /// <summary>1.15.6.213: called once by the orchestrator: the effective parallel download limit, split per tier (TierSlots).</summary>
@@ -121,7 +148,12 @@ public sealed class DownloadPriorityQueue
     /// <summary>The tier of the batch's player.</summary>
     public int GetTier(DownloadBatchInfo batch) => GetTier(batch.Pair);
 
-    public int GetTier(Pair? pair)
+    public int GetTier(Pair? pair) => GetTier(pair, null);
+
+    /// <summary>1.15.6.425 / 1.15.6.443: the tier of a pair (fileHash == null) or one file for this player.
+    /// When NoisesPrioritizeWhitelistedSound is on and the pair has a whitelisted sound, both pair-level tiering
+    /// (crowd, budget, not-drawn defer, apply/batch, status) and per-file sound downloads get tier 0 (Listed).</summary>
+    public int GetTier(Pair? pair, string? fileHash)
     {
         if (pair == null) return PriorityTiers.Everyone;
         var cfg = VierAIConfigStore.Current;
@@ -129,13 +161,19 @@ public sealed class DownloadPriorityQueue
         var alias = pair.UserData.Alias;
         var listed = cfg.UIDsToPrioritize.Exists(p =>
             string.Equals(p, uid, StringComparison.Ordinal) || (!string.IsNullOrEmpty(alias) && string.Equals(p, alias, StringComparison.Ordinal)));
-        return PriorityTiers.Classify(listed, _friends.IsFriend(pair.HashedCID), _friends.IsPartyMember(pair.HashedCID), pair.IsDirectlyPaired && !pair.IsOneSidedPair);
+        // 1.15.6.443: pair-level whitelisted-sound boost (tier 0) while keeping per-file .scd SoundBoost intact.
+        var whitelistedSound = fileHash == null
+            ? PriorityTiers.PairSoundBoost(cfg.NoisesPrioritizeWhitelistedSound, () => pair.PSyncHasWhitelistedSound)
+            : PriorityTiers.SoundBoost(cfg.NoisesPrioritizeWhitelistedSound, () => pair.PSyncIsSoundFile(fileHash), () => pair.PSyncHasWhitelistedSound)
+              || PriorityTiers.PairSoundBoost(cfg.NoisesPrioritizeWhitelistedSound, () => pair.PSyncHasWhitelistedSound);
+        return PriorityTiers.Classify(listed, _friends.IsFriend(pair.HashedCID), _friends.IsPartyMember(pair.HashedCID), pair.IsDirectlyPaired && !pair.IsOneSidedPair, whitelistedSound);
     }
 
     /// <summary>Starts waiting for a slot. The slot has been taken from the semaphore when the task completes.</summary>
-    public Task WaitForSlotAsync(string key, int tier, CancellationToken token, Pair? pair = null)
+    public SlotTicket WaitForSlotAsync(string key, int tier, CancellationToken token, Pair? pair = null)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (pair != null) tier = Math.Min(tier, GetTier(pair, key)); // 1.15.6.425: a boosted sound file waits in the top tier
         var waiter = new Waiter { Key = key, Tier = tier, Sequence = Interlocked.Increment(ref _sequence), Tcs = tcs };
         if (pair != null) waiter.Pairs.Add(pair);
         lock (_lock)
@@ -160,13 +198,14 @@ public sealed class DownloadPriorityQueue
         }
 
         Pump();
-        return tcs.Task;
+        return new SlotTicket(key, waiter.Sequence, tcs.Task);
     }
 
     /// <summary>Raises a queued or running download to a better tier (a higher-tier player now needs a file that is already in flight).</summary>
     public void Promote(string key, int tier, Pair? pair = null)
     {
         var from = -1;
+        if (pair != null) tier = Math.Min(tier, GetTier(pair, key)); // 1.15.6.425: per-file tier (sound boost)
         lock (_lock)
         {
             var waiter = _waiters.Find(w => string.Equals(w.Key, key, StringComparison.Ordinal));
@@ -199,6 +238,7 @@ public sealed class DownloadPriorityQueue
         {
             _holders.Remove(key);
             _holderPairs.Remove(key);
+            _holderSeq.Remove(key);
         }
     }
 
@@ -218,7 +258,7 @@ public sealed class DownloadPriorityQueue
                 {
                     if (w.Pairs.Count == 0) continue;
                     considered++;
-                    var t = BestTierOf(w.Pairs);
+                    var t = BestTierOf(w.Pairs, w.Key);
                     if (t != w.Tier) { w.Tier = t; changed++; }
                 }
 
@@ -226,7 +266,7 @@ public sealed class DownloadPriorityQueue
                 {
                     if (!_holderPairs.TryGetValue(key, out var pairs) || pairs.Count == 0) continue;
                     considered++;
-                    var t = BestTierOf(pairs);
+                    var t = BestTierOf(pairs, key);
                     if (t != _holders[key]) { _holders[key] = t; changed++; }
                 }
             }
@@ -241,21 +281,15 @@ public sealed class DownloadPriorityQueue
         Pump();
     }
 
-    private int BestTierOf(List<Pair> pairs)
+    private int BestTierOf(List<Pair> pairs, string key)
     {
-        var best = PriorityTiers.Everyone;
-        foreach (var p in pairs)
-        {
-            var t = GetTier(p);
-            if (t < best) best = t;
-        }
-
-        return best;
+        return PriorityTiers.BestOf(pairs, p => GetTier(p, key));
     }
 
     /// <summary>Hands out free slots to waiting downloads, best tier first, then by arrival.</summary>
     public void Pump()
     {
+        var staleHandoffs = 0;
         lock (_lock)
         {
             while (_waiters.Count > 0)
@@ -271,14 +305,32 @@ public sealed class DownloadPriorityQueue
                 _waiters.Remove(next);
                 _holders[next.Key] = next.Tier;
                 _holderPairs[next.Key] = next.Pairs;
+                _holderSeq[next.Key] = next.Sequence;
                 var waited = Environment.TickCount64 - next.EnqueuedTick;
                 foreach (var wp in next.Pairs)
                 {
                     var uid = wp.UserData.UID;
                     if (!_waitMs.TryGetValue(uid, out var prev) || waited > prev) _waitMs[uid] = waited;
                 }
-                next.Tcs.TrySetResult();
+                // 1.15.6.427 (PFAF-28): when the waiter was cancelled before it got the slot, the holder entry is dropped and the slot
+                // goes back (after the lock is released); before, nobody ever released it and the queue showed a permanent "+N waiting".
+                SlotHandoff.Complete(() => next.Tcs.TrySetResult(), () =>
+                {
+                    // Only this waiter was just recorded as the holder (same key and sequence).
+                    if (SlotHandoff.ForgetIfHolder(_holderSeq, next.Key, next.Sequence))
+                    {
+                        _holders.Remove(next.Key);
+                        _holderPairs.Remove(next.Key);
+                        _holderSeq.Remove(next.Key);
+                    }
+                }, () => staleHandoffs++);
             }
+        }
+
+        for (; staleHandoffs > 0; staleHandoffs--)
+        {
+            _logger.LogDebug("Priority: a download was cancelled as its slot was handed over; the slot is released");
+            _releaseSlot();
         }
     }
 

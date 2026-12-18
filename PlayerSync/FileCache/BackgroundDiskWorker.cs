@@ -21,6 +21,7 @@ public sealed class BackgroundDiskWorker : IDisposable
     private readonly SemaphoreSlim _wake = new(0);
     private readonly Thread _thread;
     private bool _disposed;
+    private int _externalWrites;
 
     public BackgroundDiskWorker(ILogger<BackgroundDiskWorker> logger)
     {
@@ -34,6 +35,19 @@ public sealed class BackgroundDiskWorker : IDisposable
     }
 
     public bool IsOnDiskThread => ReferenceEquals(Thread.CurrentThread, _thread);
+
+    /// <summary>
+    /// 1.15.6.437: finalize cache writes that run on the write pool instead of this thread. While one is queued or running, idle
+    /// maintenance stays off (it runs only when no download write is waiting), exactly as for writes on this thread.
+    /// </summary>
+    public void BeginExternalWrite() => Interlocked.Increment(ref _externalWrites);
+
+    public void EndExternalWrite() => Interlocked.Decrement(ref _externalWrites);
+
+    /// <summary>1.15.6.437: lowers the calling thread to background I/O (the write pool workers use it like the disk thread does).</summary>
+    public static bool EnterBackgroundIo() => SetThreadPriority(GetCurrentThread(), ThreadModeBackgroundBegin);
+
+    public static void LeaveBackgroundIo() => SetThreadPriority(GetCurrentThread(), ThreadModeBackgroundEnd);
 
     public Task RunAsync(Action action, CancellationToken cancellationToken = default)
     {
@@ -164,7 +178,7 @@ public sealed class BackgroundDiskWorker : IDisposable
                     continue;
                 }
 
-                if (_idle.TryDequeue(out var idle))
+                if (Volatile.Read(ref _externalWrites) == 0 && _idle.TryDequeue(out var idle))
                 {
                     Invoke(idle);
                     continue;

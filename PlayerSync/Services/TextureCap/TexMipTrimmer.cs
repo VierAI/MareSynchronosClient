@@ -28,9 +28,9 @@ public static class TexMipTrimmer
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var b = new byte[16];
-            if (fs.Read(b, 0, 16) < 16) return false;
-            info = Parse(b);
+            Span<byte> b = stackalloc byte[16];
+            if (fs.Read(b) < 16) return false;
+            info = ParseHeader(b);
             return true;
         }
         catch
@@ -39,10 +39,13 @@ public static class TexMipTrimmer
         }
     }
 
-    private static TexInfo Parse(byte[] b) => new(
-        BitConverter.ToUInt32(b, 0), BitConverter.ToUInt32(b, 4),
-        BitConverter.ToUInt16(b, 8), BitConverter.ToUInt16(b, 10), BitConverter.ToUInt16(b, 12),
+    // 1.15.6.442: shared zero-allocation .tex header parser reused by TexGpuSizeEstimator.
+    public static TexInfo ParseHeader(ReadOnlySpan<byte> b) => new(
+        BitConverter.ToUInt32(b[..4]), BitConverter.ToUInt32(b[4..8]),
+        BitConverter.ToUInt16(b[8..10]), BitConverter.ToUInt16(b[10..12]), BitConverter.ToUInt16(b[12..14]),
         b[14] & 0x7F, b[15]);
+
+    private static TexInfo Parse(byte[] b) => ParseHeader(b);
 
     /// <summary>Bytes for one mip level, or -1 for a format we don't handle.</summary>
     public static long MipSize(uint format, int width, int height)

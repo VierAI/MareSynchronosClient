@@ -19,6 +19,7 @@ public sealed partial class PairDataApplicationHandler
         {
             _pendingData ??= data;
         }
+        PSyncNoteIncomingSounds(data);
     }
 
     public CharacterData? PSyncGetAnyData()
@@ -98,7 +99,7 @@ public sealed partial class PairDataApplicationHandler
             if (entry == null || !entry.IsCacheEntry) continue; // only our own cache, never Penumbra files
             try
             {
-                if (deleteFiles && File.Exists(entry.ResolvedFilepath)) File.Delete(entry.ResolvedFilepath);
+                if (deleteFiles && File.Exists(entry.ResolvedFilepath)) { File.Delete(entry.ResolvedFilepath); FilesDirtyTracker.BumpGlobal(); }
             }
             catch (Exception ex)
             {
@@ -257,6 +258,9 @@ public sealed partial class PairDataApplicationHandler
     /// </summary>
     private void PSyncRequestReapplyAfterEviction(string hash)
     {
+        // 1.15.6.427 (426 audit M-1): mark the files dirty first, also when the pair is out of view, so the next light reapply is a full one.
+        _psyncFilesTracker.MarkDirty();
+        FilesDirtyTracker.BumpGlobal(); // a shared file may be used by other pairs too
         if (Interlocked.Exchange(ref _psyncEvictReapplyPending, 1) == 1) return;
         _ = Task.Run(async () =>
         {
@@ -269,8 +273,8 @@ public sealed partial class PairDataApplicationHandler
                 Interlocked.Exchange(ref _psyncEvictReapplyPending, 0);
             }
             if (!Pair.IsVisible) return;
-            Logger.LogDebug("PSync: requesting one cached reapply for {pair} after evicting {hash}", Pair.PairUIDName, hash);
-            Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: true));
+            Logger.LogDebug("PSync: requesting one cached reapply for {pair} after evicting {hash}", Pair.UserData.AliasOrUID, hash);
+            Mediator.Publish(new ReapplyCachedPairDataMessage(Pair, Force: true, Caller: "FileEviction"));
         });
     }
 
